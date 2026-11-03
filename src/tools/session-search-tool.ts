@@ -176,10 +176,11 @@ Returns bounded conversation snippets with session dates and project context. La
         maximum: MAX_LEGACY_SNIPPET_CHARS,
       })),
     }),
-    execute: async (_id: string, args: { query: string; project?: string; role?: string; limit?: number; snippetChars?: number }) => {
+    execute: async (_id: string, args: { query: string; project?: string; role?: unknown; limit?: number; snippetChars?: number }) => {
       const query = args.query;
       const project = args.project;
-      const role = args.role;
+      // SDK 1.5 widens enum parameters to `unknown`; the schema still constrains them.
+      const role = typeof args.role === 'string' ? args.role : undefined;
       const requestedLimit = Number.isFinite(args.limit) ? Math.floor(args.limit!) : 10;
       const limit = Math.min(Math.max(requestedLimit, 1), 20);
       const requestedSnippetChars = Number.isFinite(args.snippetChars)
