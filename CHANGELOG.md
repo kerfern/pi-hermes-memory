@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **Background review recovers when the session model only exists in the parent process**: child `pi -p` runs load only Hermes plus trusted provider/auth extensions, so a session provider registered by another extension (for example a seat provider) failed with `Model "<provider>/<model>" not found` and produced a `Memory auto-review failed in both transports` warning. Review now requests the model-resolution retry; when no `llmModelOverride` is configured, the retry omits `--model` so the child uses its own configured default model instead of replaying the unresolvable provider, while a configured override still falls back to the session's active model.
+
 ## [0.11.0] - 2026-11-11
 
 ### Added

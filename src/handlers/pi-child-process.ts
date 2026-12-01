@@ -109,10 +109,6 @@ function effectiveThinkingOverride(config: ChildLlmConfig): ThinkingLevel | unde
   return config.llmThinkingOverride ?? (normalizedModelOverride(config) ? "off" : undefined);
 }
 
-export function hasChildLlmOverrides(config: ChildLlmConfig): boolean {
-  return normalizedModelOverride(config) !== undefined || effectiveThinkingOverride(config) !== undefined;
-}
-
 /** @deprecated No longer called after PR #78 — kept for API backward compat. */
 export function inheritedExtensionArgs(argv: string[] = process.argv.slice(2)): string[] {
   const args: string[] = [];
@@ -321,7 +317,12 @@ function basePromptArgs(prompt: string, config: ChildLlmConfig, activeModel?: Ch
   // Always use --no-extensions + own path so the retry also avoids loading
   // all settings.json packages — matching the primary code path.
   const args = ["-p", "--no-session"];
-  if (activeModel?.provider && activeModel.id) {
+  // A configured model override that the child could not resolve falls back
+  // to the session's active model, which is the next-best route for that
+  // session. Without an override, the active model itself is what failed, so
+  // keep no --model at all and let the child use its own configured default:
+  // replaying the same unresolvable provider only repeats the failure.
+  if (normalizedModelOverride(config) !== undefined && activeModel?.provider && activeModel.id) {
     args.push("--model", `${activeModel.provider}/${activeModel.id}`);
   }
   appendOwnExtensionArgs(args, config);
@@ -493,7 +494,6 @@ export async function execChildPrompt(
       if (
         result.code === 0 ||
         !options.retryWithoutOverrides ||
-        !hasChildLlmOverrides(config) ||
         !shouldRetryWithoutOverrides(result)
       ) {
         return result;
@@ -501,7 +501,6 @@ export async function execChildPrompt(
     } catch (error) {
       if (
         !options.retryWithoutOverrides ||
-        !hasChildLlmOverrides(config) ||
         !shouldRetryWithoutOverridesForError(error)
       ) {
         throw error;
