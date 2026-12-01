@@ -152,6 +152,11 @@ async function runSubprocessReview(
     // agent run; forwarding it cancels unrelated review on a later user abort.
     signal,
     timeoutMs: resolveReviewCompletionTimeoutMs(config),
+    // A session's active model can be registered by an extension the child
+    // deliberately does not load (for example a seat provider). On a
+    // model-resolution failure, retry with the child's own default model
+    // instead of surfacing a transport failure the user cannot act on.
+    retryWithoutOverrides: true,
   });
 }
 

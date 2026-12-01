@@ -827,6 +827,39 @@ describe("execChildPrompt", () => {
     ]);
   });
 
+  it("retries without --model when no override is configured and the session model is unresolvable", async () => {
+    const calls: Array<{ cmd: string; args: string[] }> = [];
+    const pi = {
+      exec: async (cmd: string, args: string[]) => {
+        calls.push({ cmd, args });
+        if (calls.length === 1) {
+          return {
+            code: 1,
+            stdout: "",
+            stderr: 'Error: Model "github-copilot-2/mai-code-2-flash" not found. Use --list-models to see available models.',
+          };
+        }
+        return { code: 0, stdout: "ok", stderr: "" };
+      },
+    };
+
+    const result = await execChildPrompt(pi as any, "hello", {}, {
+      timeoutMs: 30000,
+      retryWithoutOverrides: true,
+      model: { provider: "github-copilot-2", id: "mai-code-2-flash" },
+    });
+
+    assert.strictEqual(result.code, 0);
+    const logicalCalls = calls.map(logicalChildArgs);
+    const promptReference = logicalCalls[0].at(-1)!;
+    assert.deepStrictEqual(logicalCalls, [
+      ["-p", "--no-session", "--model", "github-copilot-2/mai-code-2-flash", ...EXT_ARGS, ...TOOL_ARGS, promptReference],
+      // No override to drop, so the retry drops the unresolvable session model
+      // too and lets the child pick its own default.
+      ["-p", "--no-session", ...EXT_ARGS, ...TOOL_ARGS, promptReference],
+    ]);
+  });
+
   it("uses the resolved Windows node.exe invocation for both override retry attempts", async () => {
     const directory = await fs.mkdtemp(path.join(os.tmpdir(), "pi-windows-retry-"));
     const binDirectory = path.join(directory, "bin");

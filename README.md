@@ -435,6 +435,8 @@ If direct mode fails (no model, no auth, provider error, unparseable response, o
 
 The subprocess path is restricted to memory operations by construction. Child `pi -p` processes run with `--tools memory_add,memory_replace,memory_remove` and `--exclude-tools mcp__*`, so a background child cannot edit files, run commands, touch skills, or reach MCP tools even when the fallback model is a weak one. Children skip the injected memory policy, which describes tools a child cannot call, and they keep your project as their working directory because the memory tools bind the project store from it. With file and shell tools unreachable, they can only write memory entries.
 
+Children load only Hermes and the provider/auth extensions listed in `childExtensionPaths` or detected as auth adapters. A session model registered by any other extension therefore may not exist in the child. If the child rejects the selected model or provider, review retries once: with no `llmModelOverride` configured, the retry omits `--model` so the child uses its own configured default model; with an override configured, the retry falls back to the session's active model.
+
 Set `reviewTransport` in config only when you need to override this:
 
 | Value | Behavior |
