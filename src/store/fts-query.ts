@@ -43,27 +43,33 @@ export function hasExplicitFts5Operator(query: string): boolean {
  * working, but FTS5 reads `policy-only` as query syntax and the whole statement
  * fails with `no such column: only` (#307). Quoting the term makes it data again
  * while the operators stay syntax, so the caller keeps the semantics it asked
- * for instead of degrading to natural-language terms. `NEAR(a-b, 5)`,
- * `content:policy-only` and already-quoted phrases are deliberately untouched:
- * they either contain their own grouping or are syntax the caller asked for.
+ * for instead of degrading to natural-language terms.
  *
- * The scan is character-level and tracks whether it is inside a quoted
- * phrase, because the tokenizer regex loses sync when a bareword ends with
- * an opening quote (`content:"alpha`): it then treats the rest of a
- * column-filtered phrase as barewords and rewrites the hyphenated term inside
- * it, producing `content:"alpha "policy-only" mode"` (#307 review). Text
- * between quotes is copied verbatim; only top-level barewords are examined.
+ * The scan is character-level and tracks quotes and parentheses. Text inside
+ * NEAR(...) groups is copied verbatim, while Boolean/column-filter parentheses
+ * may still contain barewords that need quoting. Already-quoted phrases,
+ * column filters, prefix markers and leading-hyphen syntax stay untouched.
  */
 function quoteFts5HyphenatedBarewords(query: string): string {
   let out = '';
   let bare = '';
+  let lastBareWord = '';
   let inQuote = false;
+  let parenthesisDepth = 0;
+  let nearParenthesisDepth = 0;
+  const isNearToken = (token: string): boolean => {
+    const normalized = token.trim().toLowerCase();
+    return normalized === 'near'
+      || normalized.endsWith(':near')
+      || normalized.endsWith('*near');
+  };
   const flushBare = (): void => {
     if (!bare) return;
+    lastBareWord = bare;
     // A bareword cannot contain a quote here (a quote toggles inQuote), so
-    // no escaping is needed; the guard above FTS5_QUOTABLE_BAREWORD keeps
-    // column filters (`content:policy-only`), NEAR groups and `*`/`-`
-    // prefixes untouched.
+    // no escaping is needed. The guard above keeps column filters
+    // (`content:policy-only`), prefix markers and leading-hyphen syntax
+    // untouched while quoting ordinary hyphenated barewords.
     out += bare.includes('-') && FTS5_QUOTABLE_BAREWORD.test(bare)
       ? `"${bare}"`
       : bare;
@@ -72,12 +78,41 @@ function quoteFts5HyphenatedBarewords(query: string): string {
   for (const ch of query) {
     if (ch === '"') {
       flushBare();
+      lastBareWord = '';
       inQuote = !inQuote;
       out += ch;
-    } else if (inQuote || /\s/.test(ch)) {
+    } else if (inQuote) {
+      flushBare();
+      lastBareWord = '';
+      out += ch;
+    } else if (ch === '(') {
+      const opensNear = isNearToken(bare)
+        || (bare.length === 0 && isNearToken(lastBareWord));
+      flushBare();
+      lastBareWord = '';
+      parenthesisDepth++;
+      if (opensNear && nearParenthesisDepth === 0) {
+        nearParenthesisDepth = parenthesisDepth;
+      }
+      out += ch;
+    } else if (ch === ')') {
+      const closingDepth = parenthesisDepth;
+      flushBare();
+      lastBareWord = '';
+      parenthesisDepth = Math.max(0, parenthesisDepth - 1);
+      if (nearParenthesisDepth === closingDepth) {
+        nearParenthesisDepth = 0;
+      }
+      out += ch;
+    } else if (nearParenthesisDepth > 0 && parenthesisDepth >= nearParenthesisDepth) {
+      flushBare();
+      lastBareWord = '';
+      out += ch;
+    } else if (/\s/.test(ch)) {
       flushBare();
       out += ch;
     } else {
+      lastBareWord = '';
       bare += ch;
     }
   }

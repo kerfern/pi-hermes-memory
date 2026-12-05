@@ -69,6 +69,13 @@ describe('fts-query', () => {
       assert.strictEqual(normalizeFts5Query('auth OR database'), 'auth OR database');
     });
 
+    it('quotes hyphenated barewords in Boolean groups but preserves NEAR groups', () => {
+      assert.strictEqual(
+        normalizeFts5Query('(alpha OR release-notes OR beta) AND omega'),
+        '(alpha OR "release-notes" OR beta) AND omega',
+      );
+    });
+
     it('quotes a hyphenated bareword instead of letting FTS5 read it as syntax (#307)', () => {
       // FTS5 parses `policy-only` as column `policy` minus `only` and fails the
       // whole statement with "no such column: only"; the term has to stay data
@@ -86,6 +93,28 @@ describe('fts-query', () => {
       assert.strictEqual(normalizeFts5Query('"policy-only" OR alpha'), '"policy-only" OR alpha');
       assert.strictEqual(normalizeFts5Query('alpha OR content:policy-only'), 'alpha OR content:policy-only');
       assert.strictEqual(normalizeFts5Query('NEAR(policy-only alpha, 5)'), 'NEAR(policy-only alpha, 5)');
+      assert.strictEqual(normalizeFts5Query('NEAR(alpha policy-only beta, 5)'), 'NEAR(alpha policy-only beta, 5)');
+      assert.strictEqual(normalizeFts5Query('alpha*NEAR(policy-only beta, 5)'), 'alpha*NEAR(policy-only beta, 5)');
+      assert.strictEqual(
+        normalizeFts5Query('NEAR AND(alpha OR release-notes OR beta)'),
+        'NEAR AND(alpha OR "release-notes" OR beta)',
+      );
+      assert.strictEqual(
+        normalizeFts5Query('content:NEAR(alpha policy-only beta, 20)'),
+        'content:NEAR(alpha policy-only beta, 20)',
+      );
+      assert.strictEqual(
+        normalizeFts5Query('content: NEAR (alpha policy-only beta, 20)'),
+        'content: NEAR (alpha policy-only beta, 20)',
+      );
+      assert.strictEqual(
+        normalizeFts5Query('NEAR("alpha ) release-notes beta", 5) OR tail-term'),
+        'NEAR("alpha ) release-notes beta", 5) OR "tail-term"',
+      );
+      assert.strictEqual(
+        normalizeFts5Query('(NEAR(alpha policy-only beta, 5) OR release-notes)'),
+        '(NEAR(alpha policy-only beta, 5) OR "release-notes")',
+      );
       assert.strictEqual(normalizeFts5Query('policy-only* OR alpha'), 'policy-only* OR alpha');
       assert.strictEqual(normalizeFts5Query('alpha OR -policy-only'), 'alpha OR -policy-only');
     });
