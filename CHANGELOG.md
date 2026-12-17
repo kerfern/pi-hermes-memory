@@ -7,9 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-12
+
 ### Added
 
 - Opt in to user-message projection for named Pi custom types with `userMessageCustomTypes`, including live memory handling and session search.
+
+### Changed
+- **SQLite runs without the `better-sqlite3` native addon** ([#137](https://github.com/chandra447/pi-hermes-memory/issues/137)): the native addon had to match the ABI of the Node running Pi, so Homebrew upgrades, Electron hosts and `--ignore-scripts` installs broke every memory write (the markdown write lock lives in SQLite) until `npm rebuild` succeeded. The runtime uses `node:sqlite` when available and falls back to `bun:sqlite` otherwise. The shared `SqliteDriver` contract in `src/store/sqlite/types.ts` keeps both implementations consistent. The three per-module `bun:sqlite` shims and the rebuild loader (`sqlite-native.ts`) are gone; the fallback uses `VACUUM INTO` for backups because `bun:sqlite` has no online backup API. The contract covers plain-object rows, a 5 s default `busy_timeout`, `SQLITE_*` names in `error.code`, synchronous nested transactions, `pragma()`, `backup()` with progress, and the `readonly`/`fileMustExist`/`timeout` open options. `tests/store/sqlite/driver.test.ts` runs the contract against each driver available in the runtime. The package requires Node 22.19 or newer (`engines`), the version Pi itself requires.
 
 ### Fixed
 - **Background review recovers when the session model only exists in the parent process**: child `pi -p` runs load only Hermes plus trusted provider/auth extensions, so a session provider registered by another extension (for example a seat provider) failed with `Model "<provider>/<model>" not found` and produced a `Memory auto-review failed in both transports` warning. Review now requests the model-resolution retry; when no `llmModelOverride` is configured, the retry omits `--model` so the child uses its own configured default model instead of replaying the unresolvable provider, while a configured override still falls back to the session's active model.
