@@ -85,6 +85,13 @@ Releases are automated. Do not `npm publish` by hand. **Actions → Prepare rele
 promotes the CHANGELOG's `[Unreleased]` section, commits to `main`, pushes the tag, and runs the publish pipeline (gate,
 npm via OIDC trusted publishing, GitHub Release). Recovery paths and trusted-publisher setup: `docs/PUBLISHING.md`.
 
+## Strict background-model routing
+
+- `llmAllowImplicitFallback: false` requires exact canonical `provider/model` resolution for direct review calls.
+- The same flag requires a qualified `llmModelOverride` for child processes and suppresses retries that substitute the active session model.
+- `llmFallbackModels` remains an explicit ordered fallback chain; bare ids and active-model rescue stay legacy-only.
+- Preserve the review timeout bounds: default `120000` ms, minimum `1000` ms, maximum `600000` ms.
+
 ## Effect
 
 Use the real `.ts` filenames for relative imports in `src/`. Pi loads these files directly. A `.js` suffix makes jiti probe for missing files on each startup.

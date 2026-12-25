@@ -12,6 +12,8 @@ import {
   isAuthRejection,
   parseReviewOperations,
   runDirectMemoryCompletion,
+  resolveReviewModel,
+  resolveReviewModels,
 } from "../../src/handlers/review-memory-ops.js";
 import { DatabaseManager } from "../../src/store/db.js";
 import { getMemories, reconcileMarkdownMemoryScope } from "../../src/store/sqlite-memory-store.js";
@@ -1976,5 +1978,75 @@ describe("opencode scoping and session-id degradation", () => {
 
     assert.strictEqual(result.ok, true, "a throw here must not break the job");
     assert.strictEqual(captured[0]?.["x-opencode-session"], undefined);
+  });
+});
+
+describe("strict model resolution (llmAllowImplicitFallback: false)", () => {
+  const go = { id: "deepseek-v4.1-flash", provider: "opencode-go", api: "openai-completions", reasoning: false } as Model<Api>;
+  const mai = { id: "mai-code-2-flash", provider: "github-copilot-2", api: "openai-completions", reasoning: false } as Model<Api>;
+  const otherGoId = { id: "deepseek-v4.1-flash", provider: "other", api: "openai-completions", reasoning: false } as Model<Api>;
+  const duplicateMai = { id: "mai-code-2-flash", provider: "github-copilot-2", api: "openai-completions", reasoning: false } as Model<Api>;
+
+  it("matches only the exact canonical provider/id and ignores the active Go model", () => {
+    const registry = { getAll: () => [go, mai] };
+    const config = { llmModelOverride: "github-copilot-2/mai-code-2-flash", llmAllowImplicitFallback: false };
+    assert.strictEqual(resolveReviewModel(go, registry as never, config), mai);
+    assert.deepStrictEqual(resolveReviewModels(go, registry as never, config), [mai]);
+  });
+
+  it("rejects unknown, bare-id, wrong-provider, and duplicate canonical refs", () => {
+    const registry = { getAll: () => [go, otherGoId, mai, duplicateMai] };
+    const configs = [
+      { llmModelOverride: "github-copilot-2/unknown", llmAllowImplicitFallback: false },
+      { llmModelOverride: "deepseek-v4.1-flash", llmAllowImplicitFallback: false },
+      { llmModelOverride: "github-copilot-2/deepseek-v4.1-flash", llmAllowImplicitFallback: false },
+      { llmModelOverride: "github-copilot-2/mai-code-2-flash", llmAllowImplicitFallback: false },
+    ];
+    for (const config of configs) {
+      assert.strictEqual(resolveReviewModel(go, registry as never, config), undefined);
+      assert.deepStrictEqual(resolveReviewModels(go, registry as never, config), []);
+    }
+  });
+
+  it("uses only the valid explicit fallback when the primary is missing", () => {
+    const registry = { getAll: () => [go, mai] };
+    const config = { llmFallbackModels: ["github-copilot-2/mai-code-2-flash"], llmAllowImplicitFallback: false };
+    assert.deepStrictEqual(resolveReviewModels(go, registry as never, config), [mai]);
+  });
+
+  it("returns no_model without auth or inference when no canonical ref resolves", async () => {
+    let authCalls = 0;
+    let calls = 0;
+    const registry = {
+      getApiKeyAndHeaders: async () => { authCalls++; return { ok: true as const, apiKey: "k" }; },
+      getAll: () => [go],
+      getAvailable: () => [go],
+    };
+    const result = await runDirectMemoryCompletion(
+      { model: go, modelRegistry: registry } as never,
+      null as never,
+      null,
+      {
+        userPrompt: "u",
+        systemPrompt: "s",
+        config: {
+          llmModelOverride: "github-copilot-2/mai-code-2-flash",
+          llmAllowImplicitFallback: false,
+        },
+      },
+      null,
+      null,
+      { completeSimple: (async () => { calls++; return { stopReason: "stop", content: [] }; }) as never },
+    );
+    assert.strictEqual(result.ok, false);
+    assert.strictEqual(result.fallbackReason, "no_model");
+    assert.strictEqual(authCalls, 0);
+    assert.strictEqual(calls, 0);
+  });
+
+  it("keeps legacy bare-id and active-model rescue when opt-out is unset", () => {
+    const registry = { getAll: () => [go] };
+    assert.strictEqual(resolveReviewModel(go, registry as never, { llmModelOverride: "deepseek-v4.1-flash" }), go);
+    assert.deepStrictEqual(resolveReviewModels(go, registry as never, { llmModelOverride: "missing/model" }), [go]);
   });
 });

@@ -726,3 +726,16 @@ describe("loadConfig", () => {
     assert.strictEqual(config.consolidationUsageSignals, true);
   });
 });
+
+
+describe("strict model routing", () => {
+  it("parses llmAllowImplicitFallback only as a boolean", () => {
+    fs.mkdirSync(path.dirname(TEST_CONFIG_PATH), { recursive: true });
+    for (const value of [false, true]) {
+      fs.writeFileSync(TEST_CONFIG_PATH, JSON.stringify({ llmAllowImplicitFallback: value }));
+      assert.strictEqual(loadConfig(TEST_CONFIG_PATH).llmAllowImplicitFallback, value);
+    }
+    fs.writeFileSync(TEST_CONFIG_PATH, JSON.stringify({ llmAllowImplicitFallback: "false" }));
+    assert.strictEqual(loadConfig(TEST_CONFIG_PATH).llmAllowImplicitFallback, undefined);
+  });
+});

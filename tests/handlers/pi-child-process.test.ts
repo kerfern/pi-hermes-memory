@@ -1184,3 +1184,35 @@ describe("isolated proposal child", () => {
     assert.ok(logical.includes("--no-tools"));
   });
 });
+
+
+describe("strict child routing (llmAllowImplicitFallback: false)", () => {
+  it("requires a qualified override for the normal child", () => {
+    assert.throws(
+      () => buildChildPiPromptArgs("hello", { llmAllowImplicitFallback: false }, [], { provider: "opencode-go", id: "deepseek-v4.1-flash" }),
+      /llmModelOverride must be a qualified provider\/model/,
+    );
+    assert.throws(
+      () => buildChildPiPromptArgs("hello", { llmModelOverride: "deepseek-v4.1-flash", llmAllowImplicitFallback: false }),
+      /llmModelOverride must be a qualified provider\/model/,
+    );
+  });
+
+  it("uses the exact qualified override without retry fallback", async () => {
+    const calls: Array<{ cmd: string; args: string[] }> = [];
+    const pi = {
+      exec: async (cmd: string, args: string[]) => {
+        calls.push({ cmd, args });
+        return { code: 1, stdout: "", stderr: "model not found" };
+      },
+    };
+    const stub = pi as unknown as Parameters<typeof execChildPrompt>[0];
+
+    await execChildPrompt(stub, "hello", {
+      llmModelOverride: "github-copilot-2/mai-code-2-flash",
+      llmAllowImplicitFallback: false,
+    }, { timeoutMs: 30000, retryWithoutOverrides: true });
+
+    assert.equal(calls.length, 1, "strict mode must not retry with active/default model fallback");
+  });
+});

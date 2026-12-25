@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Strict background-model routing**: `llmAllowImplicitFallback: false` requires exact canonical `provider/model` resolution and disables implicit child retry fallback to the active session model. Explicit `llmFallbackModels` remain an ordered fallback chain.
+
 ### Fixed
 - Automatic overflow consolidation commits shorter rewrites of multi-fact entries instead of rejecting every shortening proposal as unsafe, keeping a rewritten copy for each project scope. When a commit rejects proposed edits, the sweep note now includes the underlying commit reason.
 

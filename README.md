@@ -65,6 +65,10 @@ Background work uses [Effect](https://effect.website/) for deadlines, cancellati
 
 Measured results and how to reproduce them: [Performance and reliability](https://chandra447.github.io/pi-hermes-memory/performance/). Design rationale: [RFC 0001](docs/rfcs/0001-effect.md).
 
+## Strict background-model routing
+
+Set `llmAllowImplicitFallback: false` to require exact canonical `provider/model` resolution for background review and direct memory operations. Strict mode disables bare-id rescue and active/default-session child retry fallback. `llmFallbackModels` remains an explicit ordered fallback chain. Keep the review timeout bounded: default `120000` ms, minimum `1000` ms, maximum `600000` ms.
+
 ## Contributing
 
 Behavior is specified with [OpenSpec](https://openspec.dev/) under `openspec/specs/`. Start with the [contributor guide](https://chandra447.github.io/pi-hermes-memory/contributing/).

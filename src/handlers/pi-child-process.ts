@@ -11,7 +11,7 @@ import { runAbortable } from "../effect/boundary.ts";
 import { AGENT_ROOT } from "../paths.ts";
 import { MEMORY_WRITE_TOOL_NAMES } from "../constants.ts";
 
-type ChildLlmConfig = Pick<MemoryConfig, "llmModelOverride" | "llmThinkingOverride" | "childExtensionPaths">;
+type ChildLlmConfig = Pick<MemoryConfig, "llmModelOverride" | "llmFallbackModels" | "llmThinkingOverride" | "llmAllowImplicitFallback" | "childExtensionPaths">;
 
 export interface PiExecResult {
   code: number;
@@ -107,6 +107,15 @@ const OWN_EXTENSION_PATH: string = (() => {
 function normalizedModelOverride(config: ChildLlmConfig): string | undefined {
   const trimmed = config.llmModelOverride?.trim();
   return trimmed ? trimmed : undefined;
+}
+
+function isImplicitFallbackDisabled(config: ChildLlmConfig): boolean {
+  return config.llmAllowImplicitFallback === false;
+}
+
+function isQualifiedModelReference(reference: string): boolean {
+  const slashIndex = reference.indexOf("/");
+  return slashIndex > 0 && slashIndex < reference.length - 1 && !/\s/.test(reference);
 }
 
 function effectiveThinkingOverride(config: ChildLlmConfig): ThinkingLevel | undefined {
@@ -309,8 +318,17 @@ export function buildChildPiPromptArgs(
   activeModel?: ChildPiModel,
 ): string[] {
   const args = ["-p", "--no-session"];
-  const model = normalizedModelOverride(config)
-    ?? (activeModel?.provider && activeModel.id ? `${activeModel.provider}/${activeModel.id}` : undefined);
+  const override = normalizedModelOverride(config);
+  let model: string | undefined;
+  if (isImplicitFallbackDisabled(config)) {
+    if (!override || !isQualifiedModelReference(override)) {
+      throw new Error("llmModelOverride must be a qualified provider/model when llmAllowImplicitFallback is false");
+    }
+    model = override;
+  } else {
+    model = override
+      ?? (activeModel?.provider && activeModel.id ? `${activeModel.provider}/${activeModel.id}` : undefined);
+  }
   const thinking = effectiveThinkingOverride(config);
 
   if (model) args.push("--model", model);
@@ -330,7 +348,13 @@ export function buildChildPiPromptArgs(
  */
 export function buildIsolatedChildPiPromptArgs(prompt: string, config: ChildLlmConfig): string[] {
   const args = ["-p", "--no-session"];
-  const model = normalizedModelOverride(config);
+  const override = normalizedModelOverride(config);
+  if (isImplicitFallbackDisabled(config)) {
+    if (!override || !isQualifiedModelReference(override)) {
+      throw new Error("llmModelOverride must be a qualified provider/model when llmAllowImplicitFallback is false");
+    }
+  }
+  const model = override;
   const thinking = effectiveThinkingOverride(config);
   if (model) args.push("--model", model);
   if (thinking) args.push("--thinking", thinking);
@@ -545,6 +569,7 @@ const runChildWithPromptFile = Effect.fn("piChildProcess.runChildWithPromptFile"
 
     const retryable = !options.isolated
       && options.retryWithoutOverrides === true
+      && !isImplicitFallbackDisabled(config)
       && hasChildLlmOverrides(config);
     const primaryAttempt = Effect.gen(function* () {
       const invocation = yield* Effect.try({

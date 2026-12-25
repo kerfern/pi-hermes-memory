@@ -40,7 +40,7 @@ export interface DirectReviewResult {
 export interface RunDirectMemoryCompletionOptions {
   userPrompt: string;
   systemPrompt: string;
-  config: Pick<MemoryConfig, "llmModelOverride" | "llmFallbackModels" | "llmThinkingOverride">;
+  config: Pick<MemoryConfig, "llmModelOverride" | "llmFallbackModels" | "llmThinkingOverride" | "llmAllowImplicitFallback">;
   timeoutMs?: number;
   signal?: AbortSignal;
   requireAtomicShrink?: boolean;
@@ -67,7 +67,11 @@ export function resolveReviewCompletionTimeoutMs(
   return config.reviewCompletionTimeoutMs ?? DEFAULT_REVIEW_COMPLETION_TIMEOUT_MS;
 }
 
-type ReviewLlmConfig = Pick<MemoryConfig, "llmModelOverride" | "llmFallbackModels" | "llmThinkingOverride">;
+type ReviewLlmConfig = Pick<MemoryConfig, "llmModelOverride" | "llmFallbackModels" | "llmThinkingOverride" | "llmAllowImplicitFallback">;
+
+function isImplicitFallbackDisabled(config: ReviewLlmConfig): boolean {
+  return config.llmAllowImplicitFallback === false;
+}
 
 function findExactModelReferenceMatch(modelReference: string, availableModels: Model<Api>[]): Model<Api> | undefined {
   const trimmedReference = modelReference.trim();
@@ -95,6 +99,16 @@ function findExactModelReferenceMatch(modelReference: string, availableModels: M
 
   const idMatches = availableModels.filter((model) => model.id.toLowerCase() === normalizedReference);
   return idMatches.length === 1 ? idMatches[0] : undefined;
+}
+
+function findCanonicalModelReferenceMatch(modelReference: string, availableModels: Model<Api>[]): Model<Api> | undefined {
+  const trimmedReference = modelReference.trim();
+  if (!trimmedReference || !trimmedReference.includes("/")) return undefined;
+  const normalizedReference = trimmedReference.toLowerCase();
+  const matches = availableModels.filter(
+    (model) => `${model.provider}/${model.id}`.toLowerCase() === normalizedReference,
+  );
+  return matches.length === 1 ? matches[0] : undefined;
 }
 
 function normalizedModelOverride(config: ReviewLlmConfig): string | undefined {
@@ -221,6 +235,9 @@ export function resolveReviewModel(
   config: ReviewLlmConfig,
 ): Model<Api> | undefined {
   const override = normalizedModelOverride(config);
+  if (isImplicitFallbackDisabled(config)) {
+    return override ? findCanonicalModelReferenceMatch(override, modelRegistry.getAll()) : undefined;
+  }
   if (override) {
     const matched = findExactModelReferenceMatch(override, modelRegistry.getAll());
     if (matched) return matched;
@@ -234,9 +251,16 @@ export function resolveReviewModels(
   config: ReviewLlmConfig,
 ): Model<Api>[] {
   const chain = allModelOverrides(config);
-  if (chain.length === 0) return ctxModel ? [ctxModel] : [];
   const all = modelRegistry.getAll();
   const resolved: Model<Api>[] = [];
+  if (isImplicitFallbackDisabled(config)) {
+    for (const ref of chain) {
+      const m = findCanonicalModelReferenceMatch(ref, all);
+      if (m) resolved.push(m);
+    }
+    return resolved;
+  }
+  if (chain.length === 0) return ctxModel ? [ctxModel] : [];
   for (const ref of chain) {
     const m = findExactModelReferenceMatch(ref, all);
     if (m) resolved.push(m);
