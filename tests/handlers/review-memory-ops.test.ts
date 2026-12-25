@@ -6,14 +6,18 @@ import * as http from "node:http";
 import * as path from "node:path";
 import { MemoryStore } from "../../src/store/memory-store.js";
 import type { Api, Model } from "@earendil-works/pi-ai";
+import { streamSimple } from "@earendil-works/pi-ai/compat";
 import {
   applyReviewOperations,
   buildDirectReviewCompletionOptions,
   isAuthRejection,
   parseReviewOperations,
   runDirectMemoryCompletion,
+  resolveReviewModel,
+  resolveReviewModels,
 } from "../../src/handlers/review-memory-ops.js";
 import { DatabaseManager } from "../../src/store/db.js";
+import { commandCodeSessionHeader } from "../../src/handlers/commandcode-session.js";
 import { getMemories, reconcileMarkdownMemoryScope } from "../../src/store/sqlite-memory-store.js";
 import { acquireMarkdownMutationLock } from "../../src/store/markdown-mutation-lock.js";
 import {
@@ -1976,5 +1980,573 @@ describe("opencode scoping and session-id degradation", () => {
 
     assert.strictEqual(result.ok, true, "a throw here must not break the job");
     assert.strictEqual(captured[0]?.["x-opencode-session"], undefined);
+  });
+});
+
+describe("commandcode session header", () => {
+  let tmpDir: string;
+
+  beforeEach(async () => {
+    tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "review-commandcode-"));
+  });
+
+  afterEach(async () => {
+    await rmTestDir(tmpDir);
+  });
+
+  async function makeStore() {
+    const store = new MemoryStore({
+      memoryDir: tmpDir,
+      memoryCharLimit: 5000,
+      userCharLimit: 5000,
+      autoConsolidate: true,
+    });
+    await store.loadFromDisk();
+    return store;
+  }
+
+  // Stands in for CommandCode's gateway: one session header on the wire,
+  // exact model id, OpenAI-completions endpoint, and no retry without it.
+  async function startCommandCodeGateway() {
+    const seen: string[] = [];
+    const authSeen: Array<string | undefined> = [];
+    const modelsSeen: string[] = [];
+    let requests = 0;
+    const server = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (chunk) => chunks.push(chunk));
+      req.on("end", () => {
+        requests++;
+        const headerValues: string[] = [];
+        for (let i = 0; i < req.rawHeaders.length; i += 2) {
+          if (req.rawHeaders[i]?.toLowerCase() === "commandcode-session-id") {
+            headerValues.push(req.rawHeaders[i + 1] ?? "");
+          }
+        }
+        let body: { model?: string } | undefined;
+        try {
+          body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { model?: string };
+        } catch {
+          body = undefined;
+        }
+        const validPath = req.method === "POST" && req.url === "/provider/v1/chat/completions";
+        const validModel = body?.model === "deepseek/deepseek-v4.1-flash";
+        const validHeader = headerValues.length === 1 && headerValues[0]!.trim().length > 0;
+        if (!validPath || !validModel || !validHeader) {
+          res.writeHead(400, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: { message: "session_id_required" } }));
+          return;
+        }
+        const session = headerValues[0]!;
+        seen.push(session);
+        authSeen.push(req.headers.authorization);
+        modelsSeen.push(body!.model!);
+        if (req.headers.authorization === "Bearer old") {
+          res.writeHead(401, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: { message: "unauthorized", type: "authentication_error" } }));
+          return;
+        }
+        const content = JSON.stringify({
+          operations: [{ action: "add", target: "memory", content: `commandcode session ${requests}` }],
+        });
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        const send = (data: unknown) => res.write(`data: ${JSON.stringify(data)}\n\n`);
+        const created = Math.floor(Date.now() / 1000);
+        send({
+          id: `chatcmpl-${requests}`,
+          object: "chat.completion.chunk",
+          created,
+          model: body!.model,
+          choices: [{ index: 0, delta: { role: "assistant", content }, finish_reason: null }],
+        });
+        send({
+          id: `chatcmpl-${requests}`,
+          object: "chat.completion.chunk",
+          created,
+          model: body!.model,
+          choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+          usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+        });
+        res.write("data: [DONE]\n\n");
+        res.end();
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    if (address === null || typeof address === "string") throw new Error("gateway did not bind a TCP port");
+    return { server, seen, authSeen, modelsSeen, baseUrl: `http://127.0.0.1:${address.port}` };
+  }
+
+  function commandCodeModel(baseUrl: string): Model<Api> {
+    return {
+      id: "deepseek/deepseek-v4.1-flash",
+      name: "deepseek/deepseek-v4.1-flash",
+      provider: "commandcode",
+      api: "openai-completions",
+      baseUrl: `${baseUrl}/provider/v1`,
+      reasoning: false,
+      input: ["text"],
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      contextWindow: 200000,
+      maxTokens: 4096,
+    } as Model<Api>;
+  }
+
+  it("sends one stable session id through registry streamSimple and compat completeSimple, including after credential rotation", async () => {
+    const { server, seen, authSeen, modelsSeen, baseUrl } = await startCommandCodeGateway();
+    const store = await makeStore();
+    const model = commandCodeModel(baseUrl);
+    let authCalls = 0;
+
+    try {
+      const first = await runDirectMemoryCompletion(
+        {
+          model,
+          modelRegistry: {
+            getApiKeyAndHeaders: async () => {
+              authCalls++;
+              const version = authCalls === 1 ? "old" : "new";
+              return {
+                ok: true as const,
+                apiKey: `sk-${version}`,
+                headers: { Authorization: `Bearer ${version}` },
+              };
+            },
+            hasConfiguredAuth: () => true,
+            isUsingOAuth: () => false,
+            getAll: () => [model],
+            getAvailable: () => [model],
+            streamSimple: (streamModel: never, context: never, options: never) =>
+              streamSimple(streamModel, context, options),
+          },
+          sessionManager: { getSessionId: () => "ses_commandcode_a" },
+        } as never,
+        store,
+        null,
+        { userPrompt: "u", systemPrompt: "s", config: {} },
+        null,
+        null,
+      );
+
+      assert.strictEqual(first.ok, true);
+      assert.strictEqual(first.appliedCount, 1);
+      assert.deepStrictEqual(seen, ["ses_commandcode_a", "ses_commandcode_a"]);
+      assert.deepStrictEqual(authSeen, ["Bearer old", "Bearer new"]);
+
+      const second = await runDirectMemoryCompletion(
+        {
+          model,
+          modelRegistry: {
+            getApiKeyAndHeaders: async () => ({
+              ok: true as const,
+              apiKey: "sk-new",
+              headers: { Authorization: "Bearer new" },
+            }),
+            hasConfiguredAuth: () => true,
+            isUsingOAuth: () => false,
+            getAll: () => [model],
+            getAvailable: () => [model],
+          },
+          sessionManager: { getSessionId: () => "ses_commandcode_b" },
+        } as never,
+        store,
+        null,
+        { userPrompt: "u", systemPrompt: "s", config: {} },
+        null,
+        null,
+      );
+
+      assert.strictEqual(second.ok, true);
+      assert.strictEqual(second.appliedCount, 1);
+      assert.deepStrictEqual(seen, ["ses_commandcode_a", "ses_commandcode_a", "ses_commandcode_b"]);
+      assert.ok(modelsSeen.every((value) => value === "deepseek/deepseek-v4.1-flash"));
+      assert.ok(store.getMemoryEntries().some((entry) => entry.includes("commandcode session")));
+    } finally {
+      server.close();
+    }
+  });
+
+  it("keeps concurrent sessions isolated and applies each response once", async () => {
+    const { server, seen, baseUrl } = await startCommandCodeGateway();
+    const model = commandCodeModel(baseUrl);
+    const dirA = path.join(tmpDir, "a");
+    const dirB = path.join(tmpDir, "b");
+    await fs.mkdir(dirA, { recursive: true });
+    await fs.mkdir(dirB, { recursive: true });
+    const storeA = new MemoryStore({ memoryDir: dirA, memoryCharLimit: 5000, userCharLimit: 5000, autoConsolidate: true });
+    const storeB = new MemoryStore({ memoryDir: dirB, memoryCharLimit: 5000, userCharLimit: 5000, autoConsolidate: true });
+    await storeA.loadFromDisk();
+    await storeB.loadFromDisk();
+    const registry = {
+      getApiKeyAndHeaders: async () => ({
+        ok: true as const,
+        apiKey: "sk-new",
+        headers: { Authorization: "Bearer new" },
+      }),
+      hasConfiguredAuth: () => true,
+      isUsingOAuth: () => false,
+      getAll: () => [model],
+      getAvailable: () => [model],
+    };
+
+    try {
+      const [first, second] = await Promise.all([
+        runDirectMemoryCompletion(
+          { model, modelRegistry: registry, sessionManager: { getSessionId: () => "ses_concurrent_a" } } as never,
+          storeA,
+          null,
+          { userPrompt: "u", systemPrompt: "s", config: {} },
+          null,
+          null,
+        ),
+        runDirectMemoryCompletion(
+          { model, modelRegistry: registry, sessionManager: { getSessionId: () => "ses_concurrent_b" } } as never,
+          storeB,
+          null,
+          { userPrompt: "u", systemPrompt: "s", config: {} },
+          null,
+          null,
+        ),
+      ]);
+
+      assert.strictEqual(first.ok, true);
+      assert.strictEqual(second.ok, true);
+      assert.strictEqual(first.appliedCount, 1);
+      assert.strictEqual(second.appliedCount, 1);
+      assert.deepStrictEqual([...seen].sort(), ["ses_concurrent_a", "ses_concurrent_b"]);
+      assert.strictEqual(storeA.getMemoryEntries().length, 1);
+      assert.strictEqual(storeB.getMemoryEntries().length, 1);
+    } finally {
+      server.close();
+    }
+  });
+
+  it("honors a case-insensitive operator or model header without mutating frozen inputs", async () => {
+    const { server, seen, baseUrl } = await startCommandCodeGateway();
+    const modelHeaders = Object.freeze({ "CoMmAnDcOdE-SeSsIoN-Id": "model-chosen" });
+    const model = { ...commandCodeModel(baseUrl), headers: modelHeaders } as Model<Api>;
+    const authHeaders = Object.freeze({ Authorization: "Bearer new" });
+    const store = await makeStore();
+
+    try {
+      const fromModel = await runDirectMemoryCompletion(
+        {
+          model,
+          modelRegistry: {
+            getApiKeyAndHeaders: async () => ({ ok: true as const, apiKey: "sk-new", headers: authHeaders }),
+            hasConfiguredAuth: () => true,
+            isUsingOAuth: () => false,
+            getAll: () => [model],
+            getAvailable: () => [model],
+          },
+          sessionManager: { getSessionId: () => "ses_should_not_be_used" },
+        } as never,
+        store,
+        null,
+        { userPrompt: "u", systemPrompt: "s", config: {} },
+        null,
+        null,
+      );
+      assert.strictEqual(fromModel.ok, true);
+      assert.deepStrictEqual(seen, ["model-chosen"]);
+      assert.deepStrictEqual(authHeaders, { Authorization: "Bearer new" });
+      assert.deepStrictEqual(modelHeaders, { "CoMmAnDcOdE-SeSsIoN-Id": "model-chosen" });
+      assert.ok(Object.isFrozen(authHeaders));
+      assert.ok(Object.isFrozen(modelHeaders));
+
+      const operatorAuth = Object.freeze({
+        Authorization: "Bearer new",
+        "CommandCode-Session-Id": "operator-chosen",
+      });
+      const plainModel = commandCodeModel(baseUrl);
+      const fromAuth = await runDirectMemoryCompletion(
+        {
+          model: plainModel,
+          modelRegistry: {
+            getApiKeyAndHeaders: async () => ({ ok: true as const, apiKey: "sk-new", headers: operatorAuth }),
+            hasConfiguredAuth: () => true,
+            isUsingOAuth: () => false,
+            getAll: () => [plainModel],
+            getAvailable: () => [plainModel],
+          },
+          sessionManager: { getSessionId: () => "ses_should_not_be_used" },
+        } as never,
+        store,
+        null,
+        { userPrompt: "u", systemPrompt: "s", config: {} },
+        null,
+        null,
+      );
+      assert.strictEqual(fromAuth.ok, true);
+      assert.deepStrictEqual(seen, ["model-chosen", "operator-chosen"]);
+      assert.deepStrictEqual(operatorAuth, {
+        Authorization: "Bearer new",
+        "CommandCode-Session-Id": "operator-chosen",
+      });
+    } finally {
+      server.close();
+    }
+  });
+
+  it("fails locally and sanitized for missing, throwing, invalid, suppressed, and duplicate ids", async () => {
+    const model = {
+      id: "deepseek/deepseek-v4.1-flash",
+      provider: "commandcode",
+      api: "openai-completions",
+      baseUrl: "http://127.0.0.1:1",
+    } as Model<Api>;
+    let calls = 0;
+    const registry = {
+      getApiKeyAndHeaders: async () => ({ ok: true as const, apiKey: "sk-test" }),
+      hasConfiguredAuth: () => true,
+      isUsingOAuth: () => false,
+      getAll: () => [model],
+      getAvailable: () => [model],
+      streamSimple: () => {
+        calls++;
+        throw new Error("CommandCode transport must not be called without a header");
+      },
+    };
+    const run = (sessionManager: unknown, modelValue: Model<Api> = model, authHeaders?: Record<string, string | null>) =>
+      runDirectMemoryCompletion(
+        {
+          model: modelValue,
+          modelRegistry: {
+            ...registry,
+            getApiKeyAndHeaders: async () => ({ ok: true as const, apiKey: "sk-test", headers: authHeaders }),
+          },
+          sessionManager,
+        } as never,
+        null as never,
+        null,
+        { userPrompt: "u", systemPrompt: "s", config: {} },
+        null,
+        null,
+      );
+
+    const cases: Array<{ sessionManager: unknown; model?: Model<Api>; headers?: Record<string, string | null>; reason: RegExp }> = [
+      { sessionManager: {}, reason: /missing/i },
+      { sessionManager: { getSessionId: () => { throw new Error("getter-secret"); } }, reason: /missing/i },
+      { sessionManager: { getSessionId: () => "bad\nid-secret" }, reason: /invalid/i },
+      { sessionManager: { getSessionId: () => "ses_ok" }, headers: { "commandcode-session-id": null }, reason: /suppressed/i },
+      {
+        sessionManager: { getSessionId: () => "ses_ok" },
+        model: { ...model, headers: { "commandcode-session-id": "one" } } as Model<Api>,
+        headers: { "CommandCode-Session-Id": "two" },
+        reason: /duplicate/i,
+      },
+    ];
+    for (const entry of cases) {
+      const result = await run(entry.sessionManager, entry.model, entry.headers);
+      assert.strictEqual(result.ok, false);
+      assert.strictEqual(result.fallbackReason, "provider_error");
+      assert.match(result.error ?? "", entry.reason);
+      assert.ok(!(result.error ?? "").includes("secret"), `error leaked a value: ${result.error}`);
+    }
+    assert.strictEqual(calls, 0);
+  });
+
+  it("lets the next explicit fallback run after a CommandCode session-header failure", async () => {
+    const commandCode = {
+      id: "deepseek/deepseek-v4.1-flash",
+      provider: "commandcode",
+      api: "openai-completions",
+      reasoning: false,
+    } as Model<Api>;
+    const fallback = {
+      id: "mai-code-2-flash",
+      provider: "github-copilot-2",
+      api: "openai-completions",
+      reasoning: false,
+    } as Model<Api>;
+    const calls: Model<Api>[] = [];
+    const store = await makeStore();
+    const result = await runDirectMemoryCompletion(
+      {
+        model: commandCode,
+        modelRegistry: {
+          getApiKeyAndHeaders: async () => ({ ok: true as const, apiKey: "sk-test" }),
+          hasConfiguredAuth: () => true,
+          isUsingOAuth: () => false,
+          getAll: () => [commandCode, fallback],
+          getAvailable: () => [commandCode, fallback],
+          streamSimple: (streamModel: Model<Api>) => {
+            calls.push(streamModel);
+            if (streamModel === commandCode) throw new Error("must not call CommandCode without a header");
+            return {
+              result: async () => ({
+                stopReason: "stop",
+                content: [{ type: "text", text: JSON.stringify({ operations: [{ action: "add", target: "memory", content: "fallback worked" }] }) }],
+              }),
+            };
+          },
+        },
+        sessionManager: {},
+      } as never,
+      store,
+      null,
+      {
+        userPrompt: "u",
+        systemPrompt: "s",
+        config: {
+          llmModelOverride: "commandcode/deepseek/deepseek-v4.1-flash",
+          llmFallbackModels: ["github-copilot-2/mai-code-2-flash"],
+          llmAllowImplicitFallback: false,
+        },
+      },
+      null,
+      null,
+    );
+
+    assert.strictEqual(result.ok, true);
+    assert.strictEqual(result.appliedCount, 1);
+    assert.deepStrictEqual(calls, [fallback]);
+    assert.ok(store.getMemoryEntries().some((entry) => entry.includes("fallback worked")));
+  });
+
+  it("scopes Go, CommandCode, and other providers independently in one chain", async () => {
+    const go = { id: "mimo", provider: "opencode-go", api: "openai-completions", reasoning: false } as Model<Api>;
+    const commandCode = { id: "deepseek/deepseek-v4.1-flash", provider: "commandcode", api: "openai-completions", reasoning: false } as Model<Api>;
+    const other = { id: "claude", provider: "anthropic", api: "anthropic-messages", reasoning: false } as Model<Api>;
+    const captured: Array<{ model: Model<Api>; headers: Record<string, string | null> | undefined }> = [];
+    const store = await makeStore();
+    const result = await runDirectMemoryCompletion(
+      {
+        model: go,
+        modelRegistry: {
+          getApiKeyAndHeaders: async () => ({ ok: true as const, apiKey: "sk-test", headers: { Authorization: "Bearer k" } }),
+          hasConfiguredAuth: () => true,
+          isUsingOAuth: () => false,
+          getAll: () => [go, commandCode, other],
+          getAvailable: () => [go, commandCode, other],
+          streamSimple: (streamModel: Model<Api>, _context: unknown, options: { headers?: Record<string, string | null> }) => {
+            captured.push({ model: streamModel, headers: options.headers });
+            if (streamModel !== other) {
+              return { result: async () => ({ stopReason: "stop", content: [{ type: "text", text: "not json" }] }) };
+            }
+            return {
+              result: async () => ({
+                stopReason: "stop",
+                content: [{ type: "text", text: JSON.stringify({ operations: [{ action: "add", target: "memory", content: "mixed chain" }] }) }],
+              }),
+            };
+          },
+        },
+        sessionManager: { getSessionId: () => "ses_mixed_chain" },
+      } as never,
+      store,
+      null,
+      {
+        userPrompt: "u",
+        systemPrompt: "s",
+        config: {
+          llmModelOverride: "opencode-go/mimo",
+          llmFallbackModels: ["commandcode/deepseek/deepseek-v4.1-flash", "anthropic/claude"],
+          llmAllowImplicitFallback: false,
+        },
+      },
+      null,
+      null,
+    );
+
+    assert.strictEqual(result.ok, true);
+    assert.strictEqual(result.appliedCount, 1);
+    assert.deepStrictEqual(captured.map((entry) => entry.model), [go, commandCode, other]);
+    assert.strictEqual(captured[0]!.headers?.["x-opencode-session"], "ses_mixed_chain");
+    assert.strictEqual(captured[0]!.headers?.["x-opencode-client"], "pi");
+    assert.strictEqual(captured[0]!.headers?.["commandcode-session-id"], undefined);
+    assert.strictEqual(captured[1]!.headers?.["commandcode-session-id"], "ses_mixed_chain");
+    assert.strictEqual(captured[1]!.headers?.["x-opencode-session"], undefined);
+    assert.strictEqual(captured[2]!.headers?.["commandcode-session-id"], undefined);
+    assert.strictEqual(captured[2]!.headers?.["x-opencode-session"], undefined);
+  });
+
+  it("returns undefined for non-target providers and honors a valid model header", () => {
+    assert.strictEqual(
+      commandCodeSessionHeader({ provider: "opencode-go", headers: undefined }, undefined, undefined),
+      undefined,
+    );
+    assert.strictEqual(
+      commandCodeSessionHeader(
+        { provider: "commandcode", headers: { "CommandCode-Session-Id": "operator" } },
+        undefined,
+        undefined,
+      ),
+      undefined,
+    );
+    assert.throws(
+      () => commandCodeSessionHeader({ provider: "commandcode", headers: undefined }, undefined, undefined),
+      /missing/i,
+    );
+  });
+});
+
+describe("strict model resolution (llmAllowImplicitFallback: false)", () => {
+  const go = { id: "deepseek-v4.1-flash", provider: "opencode-go", api: "openai-completions", reasoning: false } as Model<Api>;
+  const mai = { id: "mai-code-2-flash", provider: "github-copilot-2", api: "openai-completions", reasoning: false } as Model<Api>;
+  const otherGoId = { id: "deepseek-v4.1-flash", provider: "other", api: "openai-completions", reasoning: false } as Model<Api>;
+  const duplicateMai = { id: "mai-code-2-flash", provider: "github-copilot-2", api: "openai-completions", reasoning: false } as Model<Api>;
+
+  it("matches only the exact canonical provider/id and ignores the active Go model", () => {
+    const registry = { getAll: () => [go, mai] };
+    const config = { llmModelOverride: "github-copilot-2/mai-code-2-flash", llmAllowImplicitFallback: false };
+    assert.strictEqual(resolveReviewModel(go, registry as never, config), mai);
+    assert.deepStrictEqual(resolveReviewModels(go, registry as never, config), [mai]);
+  });
+
+  it("rejects unknown, bare-id, wrong-provider, and duplicate canonical refs", () => {
+    const registry = { getAll: () => [go, otherGoId, mai, duplicateMai] };
+    const configs = [
+      { llmModelOverride: "github-copilot-2/unknown", llmAllowImplicitFallback: false },
+      { llmModelOverride: "deepseek-v4.1-flash", llmAllowImplicitFallback: false },
+      { llmModelOverride: "github-copilot-2/deepseek-v4.1-flash", llmAllowImplicitFallback: false },
+      { llmModelOverride: "github-copilot-2/mai-code-2-flash", llmAllowImplicitFallback: false },
+    ];
+    for (const config of configs) {
+      assert.strictEqual(resolveReviewModel(go, registry as never, config), undefined);
+      assert.deepStrictEqual(resolveReviewModels(go, registry as never, config), []);
+    }
+  });
+
+  it("uses only the valid explicit fallback when the primary is missing", () => {
+    const registry = { getAll: () => [go, mai] };
+    const config = { llmFallbackModels: ["github-copilot-2/mai-code-2-flash"], llmAllowImplicitFallback: false };
+    assert.deepStrictEqual(resolveReviewModels(go, registry as never, config), [mai]);
+  });
+
+  it("returns no_model without auth or inference when no canonical ref resolves", async () => {
+    let authCalls = 0;
+    let calls = 0;
+    const registry = {
+      getApiKeyAndHeaders: async () => { authCalls++; return { ok: true as const, apiKey: "k" }; },
+      getAll: () => [go],
+      getAvailable: () => [go],
+    };
+    const result = await runDirectMemoryCompletion(
+      { model: go, modelRegistry: registry } as never,
+      null as never,
+      null,
+      {
+        userPrompt: "u",
+        systemPrompt: "s",
+        config: {
+          llmModelOverride: "github-copilot-2/mai-code-2-flash",
+          llmAllowImplicitFallback: false,
+        },
+      },
+      null,
+      null,
+      { completeSimple: (async () => { calls++; return { stopReason: "stop", content: [] }; }) as never },
+    );
+    assert.strictEqual(result.ok, false);
+    assert.strictEqual(result.fallbackReason, "no_model");
+    assert.strictEqual(authCalls, 0);
+    assert.strictEqual(calls, 0);
+  });
+
+  it("keeps legacy bare-id and active-model rescue when opt-out is unset", () => {
+    const registry = { getAll: () => [go] };
+    assert.strictEqual(resolveReviewModel(go, registry as never, { llmModelOverride: "deepseek-v4.1-flash" }), go);
+    assert.deepStrictEqual(resolveReviewModels(go, registry as never, { llmModelOverride: "missing/model" }), [go]);
   });
 });

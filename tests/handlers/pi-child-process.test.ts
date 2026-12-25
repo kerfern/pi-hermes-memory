@@ -1079,3 +1079,92 @@ describe("cleanChildStderr", () => {
     assert.equal(cleanChildStderr(), "");
   });
 });
+
+describe("strict child routing (llmAllowImplicitFallback: false)", () => {
+  it("uses the qualified primary and explicit low thinking instead of the active Go model", () => {
+    assert.deepStrictEqual(
+      buildChildPiPromptArgs(
+        "hello",
+        {
+          llmModelOverride: "github-copilot-2/mai-code-2-flash",
+          llmThinkingOverride: "low",
+          llmAllowImplicitFallback: false,
+        },
+        [],
+        { provider: "opencode-go", id: "deepseek-v4.1-flash" },
+      ),
+      ["-p", "--no-session", "--model", "github-copilot-2/mai-code-2-flash", "--thinking", "low", ...EXT_ARGS, ...TOOL_ARGS, "hello"],
+    );
+  });
+
+  it("preserves a future CommandCode exact ref with explicit thinking", () => {
+    assert.deepStrictEqual(
+      buildChildPiPromptArgs(
+        "hello",
+        {
+          llmModelOverride: "commandcode/deepseek/deepseek-v4.1-flash",
+          llmThinkingOverride: "off",
+          llmAllowImplicitFallback: false,
+        },
+        [],
+        { provider: "opencode-go", id: "deepseek-v4.1-flash" },
+      ),
+      ["-p", "--no-session", "--model", "commandcode/deepseek/deepseek-v4.1-flash", "--thinking", "off", ...EXT_ARGS, ...TOOL_ARGS, "hello"],
+    );
+  });
+
+  it("requires a qualified primary and refuses the active model in opt-out mode", () => {
+    assert.throws(
+      () => buildChildPiPromptArgs("hello", { llmAllowImplicitFallback: false }, [], { provider: "opencode-go", id: "deepseek-v4.1-flash" }),
+      /llmModelOverride|qualified|provider\/model/i,
+    );
+    assert.throws(
+      () => buildChildPiPromptArgs("hello", { llmModelOverride: "mai-code-2-flash", llmAllowImplicitFallback: false }, []),
+      /llmModelOverride|qualified|provider\/model/i,
+    );
+  });
+
+  it("does not retry a resolved override failure with the active model", async () => {
+    const calls: string[][] = [];
+    const pi = {
+      exec: async (_cmd: string, args: string[]) => {
+        calls.push(args);
+        return { code: 1, stdout: "", stderr: "model not found" };
+      },
+    };
+    const result = await execChildPrompt(pi as any, "hello", {
+      llmModelOverride: "missing/model",
+      llmAllowImplicitFallback: false,
+    }, {
+      timeoutMs: 30000,
+      retryWithoutOverrides: true,
+      model: { provider: "opencode-go", id: "deepseek-v4.1-flash" },
+    });
+    assert.strictEqual(result.code, 1);
+    assert.strictEqual(calls.length, 1);
+    assert.ok(calls[0].includes("missing/model"));
+    assert.ok(!calls[0].includes("opencode-go/deepseek-v4.1-flash"));
+  });
+
+  it("does not retry a thrown override resolution failure with the active model", async () => {
+    const calls: string[][] = [];
+    const pi = {
+      exec: async (_cmd: string, args: string[]) => {
+        calls.push(args);
+        throw new Error("model not found");
+      },
+    };
+    await assert.rejects(
+      () => execChildPrompt(pi as any, "hello", {
+        llmModelOverride: "missing/model",
+        llmAllowImplicitFallback: false,
+      }, {
+        timeoutMs: 30000,
+        retryWithoutOverrides: true,
+        model: { provider: "opencode-go", id: "deepseek-v4.1-flash" },
+      }),
+      /model not found/,
+    );
+    assert.strictEqual(calls.length, 1);
+  });
+});

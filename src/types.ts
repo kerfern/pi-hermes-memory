@@ -65,6 +65,8 @@ export interface MemoryConfig {
   llmModelOverride?: string;
   /** Fallback model chain tried in order when the primary review model fails (rate limit, 401/403, 404, 500/503, invalid response). Default: unset */
   llmFallbackModels?: string[];
+  /** Allow legacy implicit fallback to the active session model or a bare model id when a configured model reference does not resolve. Default: unset (legacy behavior). Set false to require exact canonical provider/id matches and disable child retries to the active model. */
+  llmAllowImplicitFallback?: boolean;
   /** Override thinking level used for child pi -p subprocess LLM calls. Default: unset */
   llmThinkingOverride?: ThinkingLevel;
   /** Trusted Pi extension sources required by child processes, such as custom providers or auth adapters. */

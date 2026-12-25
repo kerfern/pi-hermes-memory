@@ -50,6 +50,7 @@ import { migrateThenSyncMarkdownMemories, registerSyncMarkdownMemoriesCommand } 
 import { registerPreviewContextCommand } from "./handlers/preview-context.js";
 import { registerStandingPinCommand } from "./handlers/standing-pin.js";
 import { isMemoryChildProcess } from "./handlers/pi-child-process.js";
+import { registerMemoryChildHeaders } from "./handlers/commandcode-session.js";
 import { StandingInstructions } from "./store/standing-instructions.js";
 import { STANDING_FILE } from "./constants.js";
 import { loadConfig } from "./config.js";
@@ -90,6 +91,7 @@ export function registerProjectSkillDiscoveryHandler(
 }
 
 export default function (pi: ExtensionAPI) {
+  registerMemoryChildHeaders(pi);
   const config = loadConfig();
   const lazy = config.lazyInitialization === true && config.memoryMode === "policy-only";
   let sessionContext: ExtensionContext | undefined;

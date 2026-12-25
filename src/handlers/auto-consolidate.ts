@@ -41,7 +41,7 @@ type MemoryTarget = "memory" | "user" | "failure";
 type ToolMemoryTarget = MemoryTarget | "project";
 type ConsolidationLlmConfig = Pick<
   MemoryConfig,
-  "llmModelOverride" | "llmThinkingOverride" | "reviewTransport"
+  "llmModelOverride" | "llmFallbackModels" | "llmThinkingOverride" | "llmAllowImplicitFallback" | "reviewTransport"
   | "consolidationChunking" | "consolidationChunkChars" | "consolidationUsageSignals"
 >;
 
