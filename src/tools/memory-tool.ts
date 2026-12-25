@@ -1,7 +1,7 @@
 /**
  * Memory write tools — registers the LLM-callable memory_add, memory_replace,
  * and memory_remove tools.
- * See PLAN.md → "Hermes Source File Reference Map" for source lines.
+ * Historical Hermes source reference: docs/archive/plans/original-v0.1-implementation.md.
  */
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";

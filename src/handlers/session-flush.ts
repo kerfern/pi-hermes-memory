@@ -1,7 +1,7 @@
 /**
  * Session flush — gives the agent one turn to save memories before context is lost.
  * Ported from hermes-agent/run_agent.py (flush_memories).
- * See PLAN.md → "Hermes Source File Reference Map" for source lines.
+ * Historical Hermes source reference: docs/archive/plans/original-v0.1-implementation.md.
  *
  * Default transport: in-process direct completion (same mechanism as
  * background review — see review-memory-ops.ts). Falls back to a `pi -p`

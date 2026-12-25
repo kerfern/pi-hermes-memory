@@ -1,83 +1,66 @@
-# Pi Hermes Memory Extension
+# Pi Hermes Memory
 
-## Project Overview
+## Project overview
 
-This is a Pi coding agent extension that brings Hermes-style persistent memory and a learning loop to any Pi user. After `pi install`, users get persistent memory across sessions, a background learning loop, and session-end flush.
+Pi Hermes Memory is a TypeScript Pi extension for persistent Markdown memory, project-scoped memory, session search, and background learning.
 
-**v0.1 is complete** (119 tests, v0.1.0 tagged). Current work is **v0.2: Skills + Smart Curation** — see `docs/0.2/TASKS.md`.
+Current package status: release line at 0.13.0 and onward. `package.json` is the source of truth for the package version.
 
 ## Architecture
 
-- **Language**: TypeScript (loaded via jiti, no compilation needed at runtime)
-- **Runtime**: Pi extension API (`@earendil-works/pi-coding-agent`)
-- **Storage**: Two markdown files (`MEMORY.md`, `USER.md`) in `~/.pi/agent/memory/`
-- **Entry point**: `src/index.ts` — registers tools, event handlers, and commands
+- Runtime: Pi extension API via jiti-loaded TypeScript.
+- Entry point: `src/index.ts` registers tools, commands, and lifecycle handlers.
+- Stores: Markdown files plus SQLite/FTS session and memory indexes.
+- Default prompt mode: `policy-only`; full prompt injection remains available as `legacy-inject`.
+- Background work: direct in-process LLM calls by default, with bounded Pi subprocess fallback.
+- Project identity: git/repository root when available; otherwise the project directory name.
+- Content safety: memory mutations pass the shared content scanner and schema-safe tool definitions.
 
-## Key Files
+## Key files
 
 | File | Purpose |
-|---|---
-| `src/index.ts` | Extension entry point — wires all components together |
-| `src/types.ts` | Shared TypeScript interfaces + `getMessageText()` helper |
-| `src/constants.ts` | Prompts, defaults, delimiter |
-| `src/store/memory-store.ts` | Core `MemoryStore` class — CRUD, persistence, frozen snapshot |
-| `src/store/content-scanner.ts` | `scanContent()` — injection/exfiltration detection |
-| `src/tools/memory-tool.ts` | `registerMemoryTool()` — LLM tool definition |
-| `src/handlers/background-review.ts` | `setupBackgroundReview()` — learning loop via `pi.exec` |
-| `src/handlers/session-flush.ts` | `setupSessionFlush()` — pre-compaction/shutdown flush |
-| `src/handlers/insights.ts` | `registerInsightsCommand()` — `/memory-insights` command |
-| `PLAN.md` | Full v0.1 implementation plan with Hermes source file reference map |
-| `docs/ROADMAP.md` | Full roadmap with Hermes competitive analysis + gap analysis |
-| `docs/0.2/TASKS.md` | v0.2 task breakdown — Skills + Smart Curation |
-| `.github/workflows/publish.yml` | Release gate → npm publish (OIDC trusted publishing) → GitHub Release |
-| `.github/workflows/release.yml` | One-dispatch release: bump, promote changelog, tag, publish |
+|---|---|
+| `src/index.ts` | Extension wiring and lifecycle registration |
+| `src/config.ts` | Config parsing and defaults |
+| `src/types.ts` | Shared types and message helpers |
+| `src/store/memory-store.ts` | Core memory CRUD, capacity, and persistence |
+| `src/store/sqlite/` | SQLite and FTS indexes and migration drivers |
+| `src/handlers/background-review.ts` | Direct/subprocess background review |
+| `src/handlers/pi-child-process.ts` | Restrictive child Pi argv and provider/auth extension loading |
+| `src/handlers/commandcode-session.ts` | CommandCode session/provider integration |
+| `src/handlers/session-flush.ts` | Compaction and shutdown flush |
+| `src/tools/` | Memory, search, session-search, and skill tools |
+| `README.md` | User-facing configuration and behavior |
+| `CHANGELOG.md` | Release history |
+| `docs/ROADMAP.md` | Current roadmap summary |
+| `docs/archive/plans/` | Historical implementation plans; not live guidance |
 
-## Design Decisions
+## Strict background-model routing
 
-1. **Frozen snapshot** — Memory is injected into system prompt once at session start, never mutated mid-session (preserves Pi's prompt caching)
-2. **Atomic writes** — Temp file + `fs.rename()` for crash safety
-3. **`pi.exec()` for background review** — Stays within Pi's intended extension API
-4. **`§` delimiter** — Same as Hermes for consistency
-5. **No SQLite** — Pi has its own `SessionManager`, we read from it directly
+The background-review and child paths support these route controls:
 
-## Hermes Source Reference
+- `llmModelOverride`: exact qualified `provider/model` seat when one is required.
+- `llmFallbackModels`: explicit ordered direct-transport fallback chain.
+- `llmAllowImplicitFallback: false`: require exact canonical resolution and disable implicit active-session/default-model child retries.
+- `childExtensionPaths`: trusted provider/auth extensions loaded by subprocesses.
+- `reviewRecentMessages`: number of recent transcript messages sent to background review; `0` keeps the existing all-message behavior.
 
-The implementation is ported from the Hermes agent harness. See `PLAN.md` → "Hermes Source File Reference Map" for exact files and line ranges to read.
-
-## Roadmap & Task Tracking
-
-- **Roadmap**: `docs/ROADMAP.md` — full roadmap with Hermes competitive analysis, gap analysis, and phased plan (v0.1 → v0.5 → v1.0)
-- **v0.1 tasks** (complete): `docs/0.1/TASKS.md`
-- **v0.2 tasks** (current): `docs/0.2/TASKS.md` — Skills, auto-consolidation, correction detection, tool-call-aware nudge
-
-**Workflow:**
-1. Pick a task from `docs/0.2/TASKS.md`
-2. Mark it `[~]` (in progress)
-3. Implement it
-4. Mark it `[x]` (done) with the commit hash
-5. Move to the next task
-
-**Before starting any work, read `docs/0.2/TASKS.md` to see what's next.**
+When strict mode is enabled, verify provider/model resolution in the live Pi catalog. Do not add implicit fallback or proxy behavior to work around a provider-resolution error.
 
 ## Development
 
 ```bash
-# Type check
 npm run check
-
-# Test locally
+npm test
 pi -e ./src/index.ts
 ```
 
-## Releasing
+Run focused tests while iterating, then `npm test` before merge or release. Keep provider and auth behavior secret-safe; never put credentials in config, tests, logs, or commits.
 
-Releases are automated — do not `npm publish` by hand. **Actions → Prepare release → Run workflow** bumps `package.json`, promotes the CHANGELOG's `[Unreleased]` section, commits to `main`, pushes the tag, and runs the publish pipeline (gate → npm via OIDC trusted publishing → GitHub Release). Full details, recovery paths, and the npm trusted-publisher setup: `docs/PUBLISHING.md`.
+## Release and publishing
 
-## Installation (for users)
+Releases are automated. Do not publish with `npm publish` manually.
 
-```bash
-pi install npm:pi-hermes-memory
-
-# or from git
-pi install git:github.com/chandra447/pi-hermes-memory
-```
+- `.github/workflows/publish.yml`: npm publish and GitHub Release gate.
+- `.github/workflows/release.yml`: one-dispatch version, changelog, tag, and publish flow.
+- `docs/PUBLISHING.md`: release setup and recovery.

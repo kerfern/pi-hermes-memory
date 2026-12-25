@@ -1,3 +1,5 @@
+> **Archived snapshot:** Historical planning only. Not current implementation guidance or configuration.
+
 # Pi Hermes Memory Extension — Complete Implementation Plan
 
 > **Status**: Ready for implementation  

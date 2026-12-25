@@ -1,7 +1,7 @@
 /**
  * MemoryStore — core persistent memory with file-backed storage.
  * Ported from hermes-agent/tools/memory_tool.py (MemoryStore class).
- * See PLAN.md → "Hermes Source File Reference Map" for source lines.
+ * Historical Hermes source reference: docs/archive/plans/original-v0.1-implementation.md.
  *
  * Design:
  * - Two stores: MEMORY.md (agent notes) and USER.md (user profile)

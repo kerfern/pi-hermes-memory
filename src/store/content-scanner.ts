@@ -1,7 +1,7 @@
 /**
  * Content scanner — blocks injection/exfiltration in memory writes.
  * Ported from hermes-agent/tools/memory_tool.py (_MEMORY_THREAT_PATTERNS, _INVISIBLE_CHARS, _scan_memory_content).
- * See PLAN.md → "Hermes Source File Reference Map" for source lines.
+ * Historical Hermes source reference: docs/archive/plans/original-v0.1-implementation.md.
  */
 
 const MEMORY_THREAT_PATTERNS: Array<{ pattern: RegExp; id: string }> = [

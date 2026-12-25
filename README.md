@@ -524,6 +524,8 @@ Create `~/.pi/agent/hermes-memory-config.json`:
   "sessionIndexExclude": [],
   "quickCheckOnOpen": true,
   "llmModelOverride": "openrouter/deepseek/deepseek-v4-flash",
+  "llmFallbackModels": [],
+  "llmAllowImplicitFallback": false,
   "llmThinkingOverride": "off",
   "childExtensionPaths": ["~/.pi/agent/git/github.com/example/custom-provider-extension/index.ts"],
   "nudgeInterval": 10,

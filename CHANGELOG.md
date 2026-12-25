@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Strict background-model routing**: `llmAllowImplicitFallback: false` requires exact canonical `provider/model` resolution for direct review calls and suppresses implicit child retries to the active or default session model. Explicit `llmFallbackModels` remain an ordered fallback chain.
+- **Trusted seat-provider auth loading**: `childExtensionPaths` can explicitly load provider/auth extension sources in isolated background Pi subprocesses.
+- **Configurable background-review timeout**: `reviewCompletionTimeoutMs` bounds one review completion across direct and subprocess transports, with a `600000` ms default. Configured values are honored verbatim; values below the default log a startup warning.
+
+### Fixed
+
+- **Seat-provider background reviews no longer replay an unregistered model**: child `pi -p` processes now load trusted provider/auth extensions and retry model resolution; with no `llmModelOverride`, the retry omits `--model`, while a configured override falls back to the session active model. Strict mode (`llmAllowImplicitFallback: false`) disables implicit retries and requires exact canonical resolution.
+
 ## [0.13.0] - 2026-12-12
 
 ### Added
@@ -15,9 +25,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - **SQLite runs without the `better-sqlite3` native addon** ([#137](https://github.com/chandra447/pi-hermes-memory/issues/137)): the native addon had to match the ABI of the Node running Pi, so Homebrew upgrades, Electron hosts and `--ignore-scripts` installs broke every memory write (the markdown write lock lives in SQLite) until `npm rebuild` succeeded. The runtime uses `node:sqlite` when available and falls back to `bun:sqlite` otherwise. The shared `SqliteDriver` contract in `src/store/sqlite/types.ts` keeps both implementations consistent. The three per-module `bun:sqlite` shims and the rebuild loader (`sqlite-native.ts`) are gone; the fallback uses `VACUUM INTO` for backups because `bun:sqlite` has no online backup API. The contract covers plain-object rows, a 5 s default `busy_timeout`, `SQLITE_*` names in `error.code`, synchronous nested transactions, `pragma()`, `backup()` with progress, and the `readonly`/`fileMustExist`/`timeout` open options. `tests/store/sqlite/driver.test.ts` runs the contract against each driver available in the runtime. The package requires Node 22.19 or newer (`engines`), the version Pi itself requires.
-
-### Fixed
-- **Background review recovers when the session model only exists in the parent process**: child `pi -p` runs load only Hermes plus trusted provider/auth extensions, so a session provider registered by another extension (for example a seat provider) failed with `Model "<provider>/<model>" not found` and produced a `Memory auto-review failed in both transports` warning. Review now requests the model-resolution retry; when no `llmModelOverride` is configured, the retry omits `--model` so the child uses its own configured default model instead of replaying the unresolvable provider, while a configured override still falls back to the session's active model.
 
 ## [0.12.0] - 2026-11-29
 
@@ -59,7 +66,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Usage-hit tracking — the promotion gate for consolidation** (`usageHitTrackingEnabled` / `consolidationUsageSignals`, both default `true`): `memory_search` now records a per-entry recall counter (`hit_count`) and last-recall date (`last_hit_at`), giving consolidation the usage signal neither the write nor the read path could see before — the prompt's "entries older than 30 days without recent references" rule finally has data behind it. Recording is one batched counter update per search and is invisible to search results, ranking, and prompts. Consolidation (direct and subprocess transports, auto and manual) appends a "Usage Signals" section listing the presented entries' recall counts — both halves capped at 20 lines (tracked entries ranked by hits descending, remainders folded into summary lines), framed as tie-breakers: well-recalled entries are load-bearing (prefer keep/merge), never-recalled entries are weaker keep candidates. The section only appears once at least one presented entry has actually been recalled, so stores without tracking history keep byte-identical prompts. `/memory-insights` gains a usage section (top-recalled entries, tracked/total counts). Counters live on the memory row itself — they die with the entry, need no pruning, and survive the legacy schema rebuild and corruption-recovery copies.
 
-- **Configurable background-review timeout**: new `reviewCompletionTimeoutMs` setting (default `600000`; the cap was previously a hardcoded `120000`) for one background-review completion, shared by the in-process direct transport and the `pi -p` subprocess fallback. Providers with a slow prefill routinely exceeded the fixed cap, and the failure surfaced as a direct `parse_error` followed by a subprocess timeout with no way to raise the budget. The cap bounds one completion rather than the whole review, so raising it cannot re-introduce the double spend tracked in [#197](https://github.com/chandra447/pi-hermes-memory/issues/197). Configured values are honored verbatim; a value below the default logs a startup warning, since one review is a full LLM turn.
 
 - **One-time provider misconfiguration notice** ([#197](https://github.com/chandra447/pi-hermes-memory/issues/197)): when a review or consolidation completion comes back with an empty answer channel and the whole payload parked in the thinking channel, the extension logs a single warning per session naming the provider/model, explaining that a server-side thinking default is swallowing the answer and that the thinking-channel recovery is best-effort, and pointing the user to fix the provider (`Ask your Pi to fix this as well.`). Normal answers, redacted-only completions, and fully empty completions never trigger it.
 

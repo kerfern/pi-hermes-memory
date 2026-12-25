@@ -1,3 +1,5 @@
+> **Archived snapshot:** Completed Ralph task-state record. Not a live task list or current instruction.
+
 # v0.3.0: Interview + Hardening — ✅ COMPLETE
 
 Published as pi-hermes-memory@0.3.0 on npm.
