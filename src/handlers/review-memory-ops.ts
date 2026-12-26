@@ -13,6 +13,7 @@ import { MemoryStore } from "../store/memory-store.ts";
 import type { DatabaseManager } from "../store/db.ts";
 import type { MemoryCategory, MemoryConfig, MemoryResult, ThinkingLevel } from "../types.ts";
 import { DEFAULT_REVIEW_COMPLETION_TIMEOUT_MS } from "../constants.ts";
+import { COMMANDCODE_SESSION_HEADER, commandCodeSessionHeader } from "./commandcode-session.ts";
 
 export interface ReviewMemoryOperation {
   action: "add" | "replace" | "remove";
@@ -171,8 +172,8 @@ function matchesHost(baseUrl: string | undefined, expectedHost: string): boolean
   }
 }
 
-/** A missing session id degrades to the pre-#250 behaviour: the attempt still
- * goes out, and the subprocess fallback owns recovery. */
+/** OpenCode can proceed without a session id. CommandCode then requires
+ * a valid operator-supplied header before sending the request. */
 function readSessionId(sessionManager: DirectReviewContext["sessionManager"]): string | undefined {
   try {
     return sessionManager.getSessionId() || undefined;
@@ -185,15 +186,19 @@ function readSessionId(sessionManager: DirectReviewContext["sessionManager"]): s
  * object, and the credential-rotation comparison below must not read hermes'
  * own header as a credential change.
  *
- * An operator-configured session header short-circuits both additions, so that
- * request carries no client header. pi keeps its client header in that case.
- * The divergence is deliberate, because honouring the operator's session id
- * completely is the more predictable contract. */
+ * CommandCode validates an operator's model or registry session header before
+ * using it in place of the session id. For OpenCode, a registry session header
+ * skips both additions: unlike pi, Hermes adds no client header in that case. */
 function directRequestHeaders(
   model: Model<Api>,
   headers: DirectRequestHeaders,
   sessionId: string | undefined,
 ): DirectRequestHeaders {
+  if (model.provider === "commandcode") {
+    const value = commandCodeSessionHeader(model, headers, sessionId);
+    if (value === undefined) return headers;
+    return { ...headers, [COMMANDCODE_SESSION_HEADER]: value };
+  }
   if (!sessionId) return headers;
   const isOpenCode = model.provider === "opencode"
     || model.provider === "opencode-go"

@@ -6,6 +6,7 @@ import * as http from "node:http";
 import * as path from "node:path";
 import { MemoryStore } from "../../src/store/memory-store.js";
 import type { Api, Model } from "@earendil-works/pi-ai";
+import { streamSimple } from "@earendil-works/pi-ai/compat";
 import {
   applyReviewOperations,
   buildDirectReviewCompletionOptions,
@@ -1978,6 +1979,174 @@ describe("opencode scoping and session-id degradation", () => {
 
     assert.strictEqual(result.ok, true, "a throw here must not break the job");
     assert.strictEqual(captured[0]?.["x-opencode-session"], undefined);
+  });
+});
+
+describe("commandcode session header", () => {
+  const model: Model<Api> = {
+    ...mockModel(false),
+    id: "deepseek/deepseek-v4.1-flash",
+    name: "DeepSeek",
+    provider: "commandcode",
+    input: ["text"],
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    contextWindow: 200000,
+    maxTokens: 4096,
+  };
+
+  // Return empty operations so the real OpenAI transport needs no disk store.
+  async function startGateway() {
+    const seen: Array<string | string[] | undefined> = [];
+    const server = http.createServer((req, res) => {
+      req.resume();
+      const session = req.headers["commandcode-session-id"];
+      seen.push(session);
+      if (!session) {
+        res.writeHead(400, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: { message: "session_id_required" } }));
+        return;
+      }
+      if (req.headers.authorization === "Bearer old") {
+        res.writeHead(401, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: { message: "unauthorized" } }));
+        return;
+      }
+      const chunk = {
+        id: "chatcmpl-test", object: "chat.completion.chunk", created: 1, model: model.id,
+        choices: [{ index: 0, delta: { role: "assistant", content: '{"operations":[]}' }, finish_reason: "stop" }],
+      };
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.end(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`);
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    assert.ok(address && typeof address === "object");
+    return { server, seen, baseUrl: `http://127.0.0.1:${address.port}/provider/v1` };
+  }
+
+  function runReview(target: Model<Api>, getSessionId: () => string, registry: object = {}) {
+    return runDirectMemoryCompletion(
+      {
+        model: target,
+        modelRegistry: {
+          getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "sk-test" }),
+          getAll: () => [target],
+          ...registry,
+        },
+        sessionManager: { getSessionId },
+      } as never,
+      null as never,
+      null,
+      { userPrompt: "u", systemPrompt: "s", config: {} },
+    );
+  }
+
+  it("sends one sessionManager id through the registry, including after credential rotation", async () => {
+    const { server, seen, baseUrl } = await startGateway();
+    let authCalls = 0;
+    let sessionReads = 0;
+    try {
+      const result = await runReview({ ...model, baseUrl }, () => `ses_${++sessionReads}`, {
+        streamSimple,
+        getApiKeyAndHeaders: async () => ({ ok: true, apiKey: ++authCalls === 1 ? "old" : "new" }),
+      });
+      assert.strictEqual(result.ok, true, result.error);
+      assert.deepStrictEqual(seen, ["ses_1", "ses_1"]);
+    } finally {
+      server.close();
+    }
+  });
+
+  it("keeps concurrent sessions separate without changing shared auth headers", async () => {
+    const { server, seen, baseUrl } = await startGateway();
+    const headers = Object.freeze({ Authorization: "Bearer new" });
+    const registry = { getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "new", headers }) };
+    const target = { ...model, baseUrl };
+    try {
+      const results = await Promise.all(["ses_a", "ses_b"].map(id => runReview(target, () => id, registry)));
+      for (const result of results) assert.strictEqual(result.ok, true, result.error);
+      assert.deepStrictEqual(seen.sort(), ["ses_a", "ses_b"]);
+    } finally {
+      server.close();
+    }
+  });
+
+  it("honors mixed-case session headers from the model or registry on the wire", async () => {
+    const { server, seen, baseUrl } = await startGateway();
+    try {
+      const headers = Object.freeze({ "CommandCode-Session-Id": "model-chosen" });
+      const fromModel = await runReview({ ...model, baseUrl, headers }, () => "ses_unused");
+      const fromAuth = await runReview({ ...model, baseUrl }, () => "ses_unused", {
+        getApiKeyAndHeaders: async () => ({
+          ok: true, apiKey: "sk-test", headers: Object.freeze({ "CommandCode-Session-ID": "operator-chosen" }),
+        }),
+      });
+      assert.strictEqual(fromModel.ok, true, fromModel.error);
+      assert.strictEqual(fromAuth.ok, true, fromAuth.error);
+      assert.deepStrictEqual(seen, ["model-chosen", "operator-chosen"]);
+    } finally {
+      server.close();
+    }
+  });
+
+  it("rejects unusable session ids locally without disclosing their values", async () => {
+    let calls = 0;
+    for (const { getSessionId, headers, reason } of [
+      { getSessionId: () => "", reason: "missing session id" },
+      { getSessionId: () => { throw new Error("getter-secret"); }, reason: "missing session id" },
+      { getSessionId: () => "bad\nid-secret", reason: "invalid session id" },
+      { getSessionId: () => "valid", headers: { "commandcode-session-id": null }, reason: "explicitly suppressed" },
+      { getSessionId: () => "valid", headers: { "commandcode-session-id": " secret" }, reason: "invalid operator value" },
+      { getSessionId: () => "valid", headers: { "CommandCode-Session-Id": "secret", "commandcode-session-id": "other" }, reason: "duplicate headers" },
+    ]) {
+      const result = await runReview(model, getSessionId, {
+        getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "sk-test", headers }),
+        streamSimple: () => { calls++; throw new Error("unexpected transport call"); },
+      });
+      assert.strictEqual(result.ok, false);
+      assert.strictEqual(result.fallbackReason, "provider_error");
+      assert.strictEqual(result.error, `CommandCode requires a valid commandcode-session-id header (${reason})`);
+    }
+    assert.strictEqual(calls, 0);
+  });
+
+  it("scopes headers to each fallback and skips only CommandCode when the session id is missing", async () => {
+    const go = { ...mockModel(false), provider: "opencode-go" };
+    const other = mockModel(false);
+    for (const sessionId of ["ses_chain", ""]) {
+      const seen: Array<[string, unknown]> = [];
+      const result = await runDirectMemoryCompletion(
+        {
+          model: go,
+          modelRegistry: {
+            getAll: () => [go, model, other],
+            getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "sk-test" }),
+            streamSimple(target: Model<Api>, _request: unknown, options: { headers?: unknown }) {
+              seen.push([target.provider, options.headers]);
+              const text = target === other ? '{"operations":[]}' : "not json";
+              return { result: async () => ({ stopReason: "stop", content: [{ type: "text", text }] }) };
+            },
+          },
+          sessionManager: { getSessionId: () => sessionId },
+        } as never,
+        null as never,
+        null,
+        {
+          userPrompt: "u", systemPrompt: "s",
+          config: {
+            llmModelOverride: `opencode-go/${go.id}`,
+            llmFallbackModels: [`commandcode/${model.id}`, `test/${other.id}`],
+            llmAllowImplicitFallback: false,
+          },
+        },
+      );
+      assert.strictEqual(result.ok, true);
+      assert.deepStrictEqual(seen, sessionId ? [
+        ["opencode-go", { "x-opencode-session": sessionId, "x-opencode-client": "pi" }],
+        ["commandcode", { "commandcode-session-id": sessionId }],
+        ["test", undefined],
+      ] : [["opencode-go", undefined], ["test", undefined]]);
+    }
   });
 });
 

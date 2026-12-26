@@ -729,6 +729,19 @@ describe("loadConfig", () => {
 
 
 describe("strict model routing", () => {
+  it("loads the real opt-out Mai fixture with low thinking only", () => {
+    fs.mkdirSync(path.dirname(TEST_CONFIG_PATH), { recursive: true });
+    fs.writeFileSync(TEST_CONFIG_PATH, JSON.stringify({
+      llmModelOverride: "github-copilot-2/mai-code-2-flash",
+      llmThinkingOverride: "low",
+      llmAllowImplicitFallback: false,
+    }));
+    const config = loadConfig(TEST_CONFIG_PATH);
+    assert.strictEqual(config.llmModelOverride, "github-copilot-2/mai-code-2-flash");
+    assert.strictEqual(config.llmThinkingOverride, "low");
+    assert.strictEqual(config.llmAllowImplicitFallback, false);
+  });
+
   it("parses llmAllowImplicitFallback only as a boolean", () => {
     fs.mkdirSync(path.dirname(TEST_CONFIG_PATH), { recursive: true });
     for (const value of [false, true]) {

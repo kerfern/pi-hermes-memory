@@ -42,6 +42,7 @@ skills:
 background-review:
   - src/handlers/background-review.ts
   - src/handlers/review-memory-ops.ts
+  - src/handlers/commandcode-session.ts
   - src/handlers/pi-child-process.ts
   - src/handlers/child-process-watchdog.mjs
 consolidation:

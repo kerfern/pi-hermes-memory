@@ -1187,6 +1187,60 @@ describe("isolated proposal child", () => {
 
 
 describe("strict child routing (llmAllowImplicitFallback: false)", () => {
+  it("uses the qualified primary and explicit low thinking instead of the active Go model", () => {
+    assert.deepStrictEqual(
+      buildChildPiPromptArgs(
+        "hello",
+        {
+          llmModelOverride: "github-copilot-2/mai-code-2-flash",
+          llmThinkingOverride: "low",
+          llmAllowImplicitFallback: false,
+        },
+        [],
+        { provider: "opencode-go", id: "deepseek-v4.1-flash" },
+      ),
+      ["-p", "--no-session", "--model", "github-copilot-2/mai-code-2-flash", "--thinking", "low", ...EXT_ARGS, ...TOOL_ARGS, "hello"],
+    );
+  });
+
+  it("preserves a future CommandCode exact ref with explicit thinking", () => {
+    assert.deepStrictEqual(
+      buildChildPiPromptArgs(
+        "hello",
+        {
+          llmModelOverride: "commandcode/deepseek/deepseek-v4.1-flash",
+          llmThinkingOverride: "off",
+          llmAllowImplicitFallback: false,
+        },
+        [],
+        { provider: "opencode-go", id: "deepseek-v4.1-flash" },
+      ),
+      ["-p", "--no-session", "--model", "commandcode/deepseek/deepseek-v4.1-flash", "--thinking", "off", ...EXT_ARGS, ...TOOL_ARGS, "hello"],
+    );
+  });
+
+  it("does not retry a thrown override resolution failure with the active model", async () => {
+    const calls: string[][] = [];
+    const pi = {
+      exec: async (_cmd: string, args: string[]) => {
+        calls.push(args);
+        throw new Error("model not found");
+      },
+    };
+    await assert.rejects(
+      () => execChildPrompt(pi, "hello", {
+        llmModelOverride: "missing/model",
+        llmAllowImplicitFallback: false,
+      }, {
+        timeoutMs: 30000,
+        retryWithoutOverrides: true,
+        model: { provider: "opencode-go", id: "deepseek-v4.1-flash" },
+      }),
+      /model not found/,
+    );
+    assert.strictEqual(calls.length, 1);
+  });
+
   it("requires a qualified override for the normal child", () => {
     assert.throws(
       () => buildChildPiPromptArgs("hello", { llmAllowImplicitFallback: false }, [], { provider: "opencode-go", id: "deepseek-v4.1-flash" }),
