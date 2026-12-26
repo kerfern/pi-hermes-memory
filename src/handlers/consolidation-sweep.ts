@@ -790,6 +790,14 @@ const runAutomaticTargetSweepEffect = Effect.fn("consolidationSweep.runTarget")(
     };
 
     let requestsUsed = 0;
+    // Once the per-trigger request cap is spent, every pause gets the overflow
+    // cooldown so the episode is not immediately re-eligible for another six requests.
+    const capCooldownUntil = (eligibleAt: number, at: number): number =>
+      requestsUsed >= MAX_REQUESTS_PER_TRIGGER
+        ? Math.max(eligibleAt, at + store.overflowCooldownWindowMs())
+        : eligibleAt;
+    const pauseReasonFor = (reason: ConsolidationFailureCode): ConsolidationFailureCode =>
+      requestsUsed >= MAX_REQUESTS_PER_TRIGGER ? "unknown" : reason;
     while (true) {
       if (ownedLease.isLost()) {
         return { disposition: "deferred" as const, progressMade, reload: progressMade };
@@ -807,20 +815,24 @@ const runAutomaticTargetSweepEffect = Effect.fn("consolidationSweep.runTarget")(
       const now = yield* Clock.currentTimeMillis;
       const remaining = deadline - now;
       if (remaining < MIN_TRIGGER_BUDGET_MS) {
-        const paused = yield* persistPaused(state!, "deadline");
+        const pauseReason = pauseReasonFor("deadline");
+        const paused = yield* persistPaused(state!, pauseReason, capCooldownUntil(0, now));
         if (isFenceDeferred(paused.result)) {
           return { disposition: "deferred" as const, progressMade, reload: progressMade };
         }
-        const progress = report(progressOf("paused", state!.progress.done, state!.progress.total, "deadline"));
+        if (paused.result === "storage") return yield* storageFailure(false);
+        const progress = report(progressOf("paused", state!.progress.done, state!.progress.total, pauseReason));
         return { disposition: "deferred" as const, progressMade, reload: progressMade, progress };
       }
 
       if (requestsUsed >= MAX_REQUESTS_PER_TRIGGER) {
-        const paused = yield* persistPaused(state!, state!.reason ?? "deadline");
+        const pauseReason = pauseReasonFor("unknown");
+        const paused = yield* persistPaused(state!, pauseReason, capCooldownUntil(0, now));
         if (isFenceDeferred(paused.result)) {
           return { disposition: "deferred" as const, progressMade, reload: progressMade };
         }
-        const progress = report(progressOf("paused", state!.progress.done, state!.progress.total));
+        if (paused.result === "storage") return yield* storageFailure(false);
+        const progress = report(progressOf("paused", state!.progress.done, state!.progress.total, pauseReason));
         return {
           disposition: "deferred" as const,
           progressMade,
@@ -977,17 +989,19 @@ const runAutomaticTargetSweepEffect = Effect.fn("consolidationSweep.runTarget")(
           const remainingAfter = deadline - (yield* Clock.currentTimeMillis);
           const retryAfterMs = outcome.retryAfterMs;
           const maxSleepWithinBudget = Math.max(0, remainingAfter - MIN_TRIGGER_BUDGET_MS);
-          if (remainingAfter < MIN_TRIGGER_BUDGET_MS
+          if (requestsUsed >= MAX_REQUESTS_PER_TRIGGER
+            || remainingAfter < MIN_TRIGGER_BUDGET_MS
             || (retryAfterMs !== undefined && retryAfterMs > maxSleepWithinBudget)) {
-            const nextEligibleAt = retryAfterMs !== undefined && retryAfterMs > 0
-              ? (yield* Clock.currentTimeMillis) + retryAfterMs
-              : 0;
-            const paused = yield* persistPaused(retryBase, "deadline", nextEligibleAt);
+            const pauseAt = yield* Clock.currentTimeMillis;
+            const retryEligibleAt = retryAfterMs !== undefined && retryAfterMs > 0 ? pauseAt + retryAfterMs : 0;
+            const nextEligibleAt = capCooldownUntil(retryEligibleAt, pauseAt);
+            const pauseReason = pauseReasonFor("deadline");
+            const paused = yield* persistPaused(retryBase, pauseReason, nextEligibleAt);
             if (isFenceDeferred(paused.result)) {
               return { disposition: "deferred" as const, progressMade, reload: progressMade };
             }
             if (paused.result === "storage") return yield* storageFailure(false);
-            const progress = report(progressOf("paused", retryBase.progress.done, retryBase.progress.total, "deadline"));
+            const progress = report(progressOf("paused", retryBase.progress.done, retryBase.progress.total, pauseReason));
             return {
               disposition: "deferred" as const,
               progressMade,

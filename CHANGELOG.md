@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Strict background-model routing**: `llmAllowImplicitFallback: false` requires exact canonical `provider/model` resolution and disables implicit child retry fallback to the active session model. Explicit `llmFallbackModels` remain an ordered fallback chain.
 
 ### Fixed
+- Automatic overflow consolidation pauses for one 30-minute overflow cooldown after the six-request cap is spent on request-cap, deadline, or retry pauses, including a sixth retryable failure with budget remaining. Previously the paused state kept `nextEligibleAt` at zero, so the next trigger immediately spent another six requests. The bounded Retry-After parser contract remains: headers are clamped to 10 minutes before comparison, so the overflow cooldown can win.
 - Automatic overflow consolidation commits shorter rewrites of multi-fact entries instead of rejecting every shortening proposal as unsafe, keeping a rewritten copy for each project scope. When a commit rejects proposed edits, the sweep note now includes the underlying commit reason.
 - Automatic consolidation proposals reference entries by number instead of requiring the model to copy exact entry text, so paraphrased or shortened `old_text` no longer fails validation as an invalid proposal. Legacy `old_text` proposals remain accepted.
 

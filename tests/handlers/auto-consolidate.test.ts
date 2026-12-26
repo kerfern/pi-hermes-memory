@@ -2427,6 +2427,138 @@ describe("automatic overflow sweep", { concurrency: 1 }, () => {
     assert.equal(readConsolidationCheckpoint(h.dbManager, key).state, null);
   });
 
+  it("pauses with cooldown on request-cap exhaustion and resumes at the saved cursor", async (t) => {
+    const h = await createSweepHarness(t, { charLimit: 100, timeoutMs: 600_000, chunkChars: 800 });
+    await seedMemoryOverGoal(h.store, Array.from({ length: 14 }, (_, i) => `cap cursor fact ${i} ${"y".repeat(280)}`));
+    const identity = await h.store.getStorageIdentity("memory");
+    const openAt = (await memoryEpisode(h))!.openAt!;
+    const key = consolidationStateKey(consolidationIdentityHash(identity), "memory", openAt);
+
+    let now = Date.now();
+    const requests: ConsolidationProposalRequest[] = [];
+    const run = () => runAutomaticSweep(h.pi, h.store, h.config, h.dbManager, undefined, undefined, {
+      timeSeams: fixedClock(() => now),
+      requestProposal: async (req) => {
+        requests.push(req);
+        const victim = req.entries[req.entries.length - 1]!;
+        return { ok: true, edits: [{ action: "remove" as const, oldText: victim }], transport: "direct", elapsedMs: 5 };
+      },
+    });
+
+    const first = await run();
+    assert.equal(requests.length, 6, "one trigger spends the six-request cap");
+    assert.equal(first.deferred, 1);
+    assert.deepEqual(first.warnings, []);
+    const paused = readConsolidationCheckpoint(h.dbManager, key).state!;
+    assert.equal(paused.nextEligibleAt, now + h.store.overflowCooldownWindowMs());
+    assert.ok(paused.cursor > 0, "paused cursor advances past the consumed batches");
+    assert.notEqual((await memoryEpisode(h))?.openAt, null, "episode stays open");
+
+    await run();
+    assert.equal(requests.length, 6, "immediate retrigger makes zero requests");
+
+    const expectedResume = (await readMemoryEntriesFor(h.memoryDir))[paused.cursor];
+    assert.ok(expectedResume, "saved cursor points at an unconsumed entry");
+    now += h.store.overflowCooldownWindowMs();
+    await run();
+    assert.ok(requests.length > 6, "sweep resumes after cooldown expiry");
+    assert.equal(requests[6]!.entries[0], expectedResume, "resumes at saved cursor");
+  });
+
+  it("applies cap cooldown when the sixth request leaves the trigger under the deadline floor", async (t) => {
+    const h = await createSweepHarness(t, { charLimit: 100, timeoutMs: 60_000, chunkChars: 800 });
+    await seedMemoryOverGoal(h.store, Array.from({ length: 12 }, (_, i) => `deadline cap fact ${i} ${"y".repeat(280)}`));
+    const identity = await h.store.getStorageIdentity("memory");
+    const openAt = (await memoryEpisode(h))!.openAt!;
+    const key = consolidationStateKey(consolidationIdentityHash(identity), "memory", openAt);
+    let now = Date.now();
+    let calls = 0;
+    const result = await runAutomaticSweep(h.pi, h.store, h.config, h.dbManager, undefined, undefined, {
+      timeSeams: fixedClock(() => now),
+      requestProposal: async (req) => {
+        calls++;
+        now += 10_000; // six requests drain the 60s trigger budget below the 10s floor
+        const victim = req.entries[req.entries.length - 1]!;
+        return { ok: true, edits: [{ action: "remove" as const, oldText: victim }], transport: "direct", elapsedMs: 5 };
+      },
+    });
+    assert.equal(calls, 6);
+    assert.equal(result.deferred, 1);
+    assert.deepEqual(result.warnings, []);
+    const saved = readConsolidationCheckpoint(h.dbManager, key).state!;
+    assert.equal(saved.nextEligibleAt, now + h.store.overflowCooldownWindowMs());
+    assert.notEqual((await memoryEpisode(h))?.openAt, null, "episode stays open");
+  });
+
+  it("applies cap cooldown when a bounded Retry-After is shorter than the cooldown", async (t) => {
+    const h = await createSweepHarness(t, { charLimit: 100, timeoutMs: 600_000, chunkChars: 800 });
+    await seedMemoryOverGoal(h.store, Array.from({ length: 12 }, (_, i) => `retry after fact ${i} ${"z".repeat(280)}`));
+    const identity = await h.store.getStorageIdentity("memory");
+    const openAt = (await memoryEpisode(h))!.openAt!;
+    const key = consolidationStateKey(consolidationIdentityHash(identity), "memory", openAt);
+    const now = Date.now();
+    const retryAfterMs = 10 * 60 * 1000;
+    let calls = 0;
+    const result = await runAutomaticSweep(h.pi, h.store, h.config, h.dbManager, undefined, undefined, {
+      timeSeams: fixedClock(() => now),
+      requestProposal: async (req) => {
+        calls++;
+        if (calls <= 5) {
+          const victim = req.entries[req.entries.length - 1]!;
+          return { ok: true, edits: [{ action: "remove" as const, oldText: victim }], transport: "direct", elapsedMs: 5 };
+        }
+        return { ok: false, reason: "provider", message: "rate limited", retryable: true, retryAfterMs, elapsedMs: 5 };
+      },
+    });
+    assert.equal(calls, 6);
+    assert.equal(result.deferred, 1);
+    assert.deepEqual(result.warnings, []);
+    const saved = readConsolidationCheckpoint(h.dbManager, key).state!;
+    assert.equal(saved.nextEligibleAt, now + h.store.overflowCooldownWindowMs(), "cap cooldown wins over the bounded Retry-After");
+    assert.notEqual((await memoryEpisode(h))?.openAt, null);
+  });
+
+  it("pauses with cooldown immediately when the sixth request is a retryable failure with budget remaining", async (t) => {
+    const h = await createSweepHarness(t, { charLimit: 100, timeoutMs: 600_000, chunkChars: 800 });
+    await seedMemoryOverGoal(h.store, Array.from({ length: 14 }, (_, i) => `retry cap fact ${i} ${"q".repeat(280)}`));
+    const identity = await h.store.getStorageIdentity("memory");
+    const openAt = (await memoryEpisode(h))!.openAt!;
+    const key = consolidationStateKey(consolidationIdentityHash(identity), "memory", openAt);
+    const now = Date.now();
+    let calls = 0;
+    let afterSixth = false;
+    const retryTimers: number[] = [];
+    const result = await runAutomaticSweep(h.pi, h.store, h.config, h.dbManager, undefined, undefined, {
+      timeSeams: {
+        now: () => now,
+        setTimeoutFn: (callback: () => void, ms: number) => {
+          if (afterSixth && ms < 10_000) retryTimers.push(ms);
+          if (ms < 10_000) callback();
+          return 0;
+        },
+        clearTimeoutFn: () => {},
+      },
+      requestProposal: async (req) => {
+        calls++;
+        if (calls <= 5) {
+          const victim = req.entries[req.entries.length - 1]!;
+          return { ok: true, edits: [{ action: "remove" as const, oldText: victim }], transport: "direct", elapsedMs: 5 };
+        }
+        afterSixth = true;
+        return { ok: false, reason: "provider", message: "rate limited", retryable: true, elapsedMs: 5 };
+      },
+    });
+    assert.equal(calls, 6);
+    assert.equal(result.deferred, 1);
+    assert.deepEqual(result.warnings, []);
+    assert.deepEqual(retryTimers, [], "no retry sleep timer is scheduled after the sixth request");
+    const saved = readConsolidationCheckpoint(h.dbManager, key).state!;
+    assert.equal(saved.outcome, "paused");
+    assert.equal(saved.reason, "unknown", "cap-coincident retry pause is not labelled provider failure");
+    assert.equal(saved.nextEligibleAt, now + h.store.overflowCooldownWindowMs());
+    assert.notEqual((await memoryEpisode(h))?.openAt, null);
+  });
+
   it("halves on timeout to the floor and grows 25% after two fast successes", async (t) => {
     const h = await createSweepHarness(t, { timeoutMs: 60_000, chunkChars: 800, charLimit: 1_000 });
     const entries = Array.from({ length: 6 }, (_, index) => longEntry(`adaptive-${index}`, 300));
