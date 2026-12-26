@@ -2089,12 +2089,28 @@ describe("commandcode session header", () => {
     }
   });
 
+  it("accepts ASCII and high bytes in session IDs and operator headers", () => {
+    const signal = new AbortController().signal;
+    for (const id of ["ses_ascii", "ses_\x80\xff"]) {
+      const headers = { "commandcode-session-id": id };
+      const own = buildDirectReviewCompletionOptions(model, {}, "off", signal, id);
+      const operator = buildDirectReviewCompletionOptions(model, { headers }, "off", signal, "unused");
+      assert.deepStrictEqual(own.headers, headers);
+      assert.deepStrictEqual(operator.headers, headers);
+    }
+  });
+
   it("rejects unusable session ids locally without disclosing their values", async () => {
     let calls = 0;
     for (const { getSessionId, headers, reason } of [
       { getSessionId: () => "", reason: "missing session id" },
       { getSessionId: () => { throw new Error("getter-secret"); }, reason: "missing session id" },
       { getSessionId: () => "bad\nid-secret", reason: "invalid session id" },
+      { getSessionId: () => "test-Ā", reason: "invalid session id" },
+      { getSessionId: () => "secret-😀", reason: "invalid session id" },
+      { getSessionId: () => "valid", headers: { "commandcode-session-id": "test-Ā" }, reason: "invalid operator value" },
+      { getSessionId: () => "valid", headers: { "commandcode-session-id": "secret-😀" }, reason: "invalid operator value" },
+      { getSessionId: () => "valid", headers: { "commandcode-session-id": "bad\x7fid" }, reason: "invalid operator value" },
       { getSessionId: () => "valid", headers: { "commandcode-session-id": null }, reason: "explicitly suppressed" },
       { getSessionId: () => "valid", headers: { "commandcode-session-id": " secret" }, reason: "invalid operator value" },
       { getSessionId: () => "valid", headers: { "CommandCode-Session-Id": "secret", "commandcode-session-id": "other" }, reason: "duplicate headers" },

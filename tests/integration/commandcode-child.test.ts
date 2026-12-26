@@ -6,24 +6,30 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { registerMemoryChildHeaders } from "../../src/handlers/commandcode-session.js";
 import { execChildPrompt } from "../../src/handlers/pi-child-process.js";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const OWN_EXTENSION = path.join(REPO_ROOT, "src/index.ts");
-// Exercise the managed host when launched by Pi: the 0.80 dev CLI does not
-// emit before_provider_headers. Keep the child HOME and agent dir isolated.
-function resolveTestCli(): string {
+// The 0.80 dev CLI does not emit before_provider_headers. Use only an
+// explicitly selected SDK or the managed host, never the dev dependency.
+function resolveTestCli(): string | undefined {
+  const sdk = process.env.PI_ROUTE_TEST_SDK;
+  if (sdk) return path.resolve(sdk, "dist/cli.js");
   const root = process.env.PI_MANAGED_INSTALL_ROOT;
   if (root) {
     const version = readFileSync(path.join(root, "current-version"), "utf8").trim();
     assert.match(version, /^\d+\.\d+\.\d+[-+.\w]*$/);
-    return path.join(root, "releases", version, "node_modules/@earendil-works/pi-coding-agent/dist/cli.js");
+    return path.resolve(root, "releases", version, "node_modules/@earendil-works/pi-coding-agent/dist/cli.js");
   }
-  return path.join(path.dirname(fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent"))), "cli.js");
+  return undefined;
 }
 const PI_CLI = resolveTestCli();
+const sdkTest = {
+  timeout: 60000,
+  skip: PI_CLI ? false : "Set PI_ROUTE_TEST_SDK to a Pi 1.x package directory or provide PI_MANAGED_INSTALL_ROOT",
+};
 
 interface SeenRequest {
   path: string;
@@ -89,7 +95,7 @@ function isSafeSessionHeader(value: unknown): value is string {
   return typeof value === "string"
     && value.trim().length > 0
     && value === value.trim()
-    && !/[\u0000-\u001f\u007f]/.test(value);
+    && !/[^\x20-\x7e\x80-\xff]/.test(value);
 }
 
 async function startGateway(): Promise<{
@@ -155,6 +161,8 @@ async function runChild(options: {
   childArgs: string[];
   promptPath: string;
 }> {
+  const cli = PI_CLI;
+  assert.ok(cli);
   const temp = await fs.mkdtemp(path.join(os.tmpdir(), "commandcode-child-test-"));
   const agentDir = path.join(temp, "agent");
   const binDir = path.join(temp, "bin");
@@ -204,9 +212,10 @@ async function runChild(options: {
   await fs.writeFile(path.join(binDir, "pi"), shim, { mode: 0o755 });
   const env: NodeJS.ProcessEnv = {
     TEST_NODE: process.execPath,
-    TEST_PI_CLI: PI_CLI,
+    TEST_PI_CLI: cli,
     HOME: temp,
-    PATH: `${binDir}:/usr/bin:/bin:/usr/sbin:/sbin`,
+    USERPROFILE: temp,
+    PATH: process.platform === "win32" ? binDir : `${binDir}:/usr/bin:/bin:/usr/sbin:/sbin`,
     TMPDIR: os.tmpdir(),
     PI_CODING_AGENT_DIR: agentDir,
     PI_OFFLINE: "1",
@@ -215,12 +224,18 @@ async function runChild(options: {
   let promptPath = "";
   const pi = {
     async exec(command: string, args: string[], execOptions: { cwd?: string }) {
+      // Windows resolves the dev CLI directly instead of using the PATH shim.
+      if (process.platform === "win32") {
+        assert.equal(args[3], process.execPath);
+        assert.equal(path.basename(args[4]!), "cli.js");
+        args = [...args.slice(0, 4), cli, ...args.slice(5)];
+      }
       childArgs = args.slice(4);
       const promptArg = childArgs.at(-1) ?? "";
       promptPath = promptArg.startsWith("@") ? promptArg.slice(1) : "";
       if (promptPath) {
         const stat = await fs.stat(promptPath);
-        assert.equal(stat.mode & 0o777, 0o600);
+        if (process.platform !== "win32") assert.equal(stat.mode & 0o777, 0o600);
       }
       return await new Promise<{ code: number; stdout: string; stderr: string }>((resolve, reject) => {
         const child = spawn(command, args, {
@@ -255,7 +270,7 @@ async function runChild(options: {
 }
 
 describe("CommandCode memory child session headers", () => {
-  it("sends one child-owned session header across every request in -p --no-session mode", { timeout: 60000 }, async () => {
+  it("sends one child-owned session header across every request in -p --no-session mode", sdkTest, async () => {
     const gateway = await startGateway();
     try {
       const result = await runChild({
@@ -294,7 +309,7 @@ describe("CommandCode memory child session headers", () => {
     }
   });
 
-  it("leaves non-CommandCode provider requests untouched", { timeout: 60000 }, async () => {
+  it("leaves non-CommandCode provider requests untouched", sdkTest, async () => {
     const gateway = await startGateway();
     try {
       const result = await runChild({ modelRef: "other/test-model", baseUrl: gateway.url });
@@ -304,6 +319,58 @@ describe("CommandCode memory child session headers", () => {
       assert.equal(gateway.seen[0]!.headers["commandcode-session-id"], undefined);
     } finally {
       await gateway.close();
+    }
+  });
+
+  it("aborts invalid CommandCode sessions through Pi's real header dispatcher", sdkTest, async () => {
+    assert.ok(PI_CLI);
+    const core = path.join(path.dirname(PI_CLI), "core");
+    const { createExtensionRuntime, ExtensionRunner, loadExtensionFromFactory } = await import(
+      pathToFileURL(path.join(core, "extensions/index.js")).href
+    );
+    const { createEventBus } = await import(pathToFileURL(path.join(core, "event-bus.js")).href);
+    const runtime = createExtensionRuntime();
+    const previous = process.env.PI_HERMES_MEMORY_CHILD;
+    process.env.PI_HERMES_MEMORY_CHILD = "1";
+    try {
+      const extension = await loadExtensionFromFactory(registerMemoryChildHeaders, REPO_ROOT, createEventBus(), runtime);
+      let sessionId = "ses_child";
+      let provider = "commandcode";
+      let aborts = 0;
+      const errors: string[] = [];
+      const runner = new ExtensionRunner([extension], runtime, REPO_ROOT, { getSessionId: () => sessionId }, {});
+      runner.bindCore({}, { getModel: () => ({ provider }), abort: () => { aborts++; } });
+      runner.onError(({ error }: { error: string }) => errors.push(error));
+
+      assert.deepStrictEqual(await runner.emitBeforeProviderHeaders({}), { "commandcode-session-id": sessionId });
+      assert.equal(aborts, 0);
+      assert.deepStrictEqual(errors, []);
+
+      for (const [id, headers, reason] of [
+        ["", {}, "missing session id"],
+        ["ses\nsecret", {}, "invalid session id"],
+        ["test-Ā", {}, "invalid session id"],
+        ["ses_child", { "commandcode-session-id": null }, "explicitly suppressed"],
+        ["ses_child", { "CommandCode-Session-Id": "secret", "commandcode-session-id": "other" }, "duplicate headers"],
+        ["ses_child", { "CommandCode-Session-Id": "secret-😀" }, "invalid operator value"],
+      ] as const) {
+        sessionId = id;
+        const result = await runner.emitBeforeProviderHeaders({ ...headers });
+        assert.equal(aborts, 1, reason);
+        assert.deepStrictEqual(result, headers);
+        assert.deepStrictEqual(errors, [`CommandCode requires a valid commandcode-session-id header (${reason})`]);
+        aborts = 0;
+        errors.length = 0;
+      }
+
+      provider = "other";
+      sessionId = "";
+      assert.deepStrictEqual(await runner.emitBeforeProviderHeaders({}), {});
+      assert.equal(aborts, 0);
+      assert.deepStrictEqual(errors, []);
+    } finally {
+      if (previous === undefined) delete process.env.PI_HERMES_MEMORY_CHILD;
+      else process.env.PI_HERMES_MEMORY_CHILD = previous;
     }
   });
 

@@ -12,7 +12,8 @@ function isValidSessionHeaderValue(value: unknown): value is string {
   if (typeof value !== "string") return false;
   if (value.trim().length === 0) return false;
   if (value !== value.trim()) return false;
-  return !/[\u0000-\u001f\u007f]/.test(value);
+  // Fetch requires a ByteString; exclude ASCII controls and DEL as well.
+  return !/[^\x20-\x7e\x80-\xff]/.test(value);
 }
 
 function sessionHeaderEntries(
@@ -76,11 +77,14 @@ export function registerMemoryChildHeaders(pi: Pick<ExtensionAPI, "on">): void {
   child.on("before_provider_headers", (event, ctx) => {
     const model = ctx.model;
     if (!model || model.provider !== "commandcode") return;
-    const value = commandCodeSessionHeader(
-      model,
-      event.headers,
-      readChildSessionId(ctx.sessionManager),
-    );
+    let value: string | undefined;
+    try {
+      value = commandCodeSessionHeader(model, event.headers, readChildSessionId(ctx.sessionManager));
+    } catch (error) {
+      // Pi reports hook exceptions but continues dispatch unless we abort.
+      if (typeof ctx.abort === "function") ctx.abort();
+      throw error;
+    }
     if (value !== undefined) event.headers[COMMANDCODE_SESSION_HEADER] = value;
   });
 }
