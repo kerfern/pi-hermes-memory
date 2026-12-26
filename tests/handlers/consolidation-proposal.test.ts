@@ -114,13 +114,22 @@ describe("buildConsolidationProposalPrompt", () => {
     if (!result.ok) return;
     assert.match(result.prompt, /<memory-context>/);
     assert.match(result.prompt, /<\/memory-context>/);
-    assert.match(result.prompt, /first fact/);
-    assert.match(result.prompt, /second fact/);
+    assert.match(result.prompt, /\[#1\] first fact/);
+    assert.match(result.prompt, /\[#2\] second fact/);
     assert.match(result.prompt, /Memory/);
     assert.match(result.prompt, /'memory'/);
     assert.ok(!result.prompt.includes("This pass covers ONLY"));
     assert.ok(!result.prompt.includes("/*"));
-    assert.match(result.prompt, /\{"operations":\[\{"action":"replace"/);
+    assert.match(result.prompt, /\{"operations":\[\]\}/);
+    assert.match(result.prompt, /bracketed entry id/i);
+
+    const exampleLine = result.prompt.split("\n").find((line) => line.startsWith('{"operations"'));
+    assert.ok(exampleLine);
+    const parsedExample = parseConsolidationProposal(exampleLine, ["first fact", "second fact"], {
+      expectedTarget: "memory",
+    });
+    assert.equal(parsedExample.ok, true);
+    if (parsedExample.ok) assert.equal(parsedExample.edits.length, 0);
   });
 
   it("adds the scope guard only for a slice of a larger store", () => {
@@ -178,6 +187,54 @@ describe("parseConsolidationProposal", () => {
     assert.equal(parsed.edits[1]?.content, "two");
     assert.equal(parsed.edits[2]?.action, "add");
     assert.equal(parsed.edits[2]?.content, "merged");
+  });
+
+  it("resolves bracketed entry ids to exact presented entries", () => {
+    const parsed = parseConsolidationProposal(
+      proposalJson([
+        { action: "remove", id: 1 },
+        { action: "replace", id: 2, content: "two" },
+        { action: "add", content: "merged" },
+      ]),
+      entries,
+      { expectedTarget: "memory" },
+    );
+    assert.equal(parsed.ok, true);
+    if (!parsed.ok) return;
+    assert.equal(parsed.edits.length, 3);
+    assert.deepEqual(parsed.edits[0], {
+      action: "remove",
+      oldText: "entry one",
+      oldDigest: computeEntryDigest("entry one"),
+    });
+    assert.equal(parsed.edits[1]?.action, "replace");
+    assert.equal(parsed.edits[1]?.oldText, "entry two");
+    assert.equal(parsed.edits[1]?.oldDigest, computeEntryDigest("entry two"));
+    assert.equal(parsed.edits[1]?.content, "two");
+    assert.equal(parsed.edits[2]?.action, "add");
+    assert.equal(parsed.edits[2]?.content, "merged");
+  });
+
+  it("rejects invalid, conflicting, or add-targeted entry ids", () => {
+    for (const id of [0, 4, 1.5, "1", null]) {
+      const parsed = parseConsolidationProposal(proposalJson([{ action: "remove", id }]), entries);
+      assert.equal(parsed.ok, false);
+      if (!parsed.ok) assert.match(parsed.message, /entry id/i);
+    }
+
+    const conflicting = parseConsolidationProposal(
+      proposalJson([{ action: "remove", id: 1, old_text: "entry two" }]),
+      entries,
+    );
+    assert.equal(conflicting.ok, false);
+    if (!conflicting.ok) assert.match(conflicting.message, /ambiguous/i);
+
+    const addWithId = parseConsolidationProposal(
+      proposalJson([{ action: "add", id: 1, content: "merged" }]),
+      entries,
+    );
+    assert.equal(addWithId.ok, false);
+    if (!addWithId.ok) assert.match(addWithId.message, /content only/i);
   });
 
   it("accepts a single fully fenced JSON payload", () => {

@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - Automatic overflow consolidation commits shorter rewrites of multi-fact entries instead of rejecting every shortening proposal as unsafe, keeping a rewritten copy for each project scope. When a commit rejects proposed edits, the sweep note now includes the underlying commit reason.
+- Automatic consolidation proposals reference entries by number instead of requiring the model to copy exact entry text, so paraphrased or shortened `old_text` no longer fails validation as an invalid proposal. Legacy `old_text` proposals remain accepted.
 
 ## [0.14.2] - 2026-12-21
 
