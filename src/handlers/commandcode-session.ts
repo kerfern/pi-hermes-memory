@@ -16,18 +16,33 @@ function isValidSessionHeaderValue(value: unknown): value is string {
   return !/[^\x20-\x7e\x80-\xff]/.test(value);
 }
 
+function matchingSessionHeaders(
+  source: Record<string, unknown> | undefined,
+): Array<[string, unknown]> {
+  const entries: Array<[string, unknown]> = [];
+  for (const [key, value] of Object.entries(source ?? {})) {
+    if (key.toLowerCase() === COMMANDCODE_SESSION_HEADER) entries.push([key, value]);
+  }
+  return entries;
+}
+
+/**
+ * Pi's getAuth merges model-level headers into auth headers, so an operator
+ * header appears in both sources. Deduplicate identical values only; two
+ * entries within one source or conflicting values are real duplicates.
+ */
 function sessionHeaderEntries(
   model: Pick<Model<Api>, "headers">,
   headers: ProviderHeaders | undefined,
 ): Array<[string, unknown]> {
-  const entries: Array<[string, unknown]> = [];
-  for (const source of [model.headers, headers]) {
-    if (!source) continue;
-    for (const [key, value] of Object.entries(source)) {
-      if (key.toLowerCase() === COMMANDCODE_SESSION_HEADER) entries.push([key, value]);
-    }
+  const fromModel = matchingSessionHeaders(model.headers);
+  const fromHeaders = matchingSessionHeaders(headers);
+  if (fromModel.length > 1 || fromHeaders.length > 1) throw sessionHeaderError("duplicate headers");
+  if (fromModel.length === 1 && fromHeaders.length === 1) {
+    if (fromModel[0]![1] !== fromHeaders[0]![1]) throw sessionHeaderError("duplicate headers");
+    return [fromModel[0]!];
   }
-  return entries;
+  return fromModel.length === 1 ? fromModel : fromHeaders;
 }
 
 /**

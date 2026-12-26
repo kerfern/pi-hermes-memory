@@ -2089,6 +2089,35 @@ describe("commandcode session header", () => {
     }
   });
 
+  it("deduplicates Pi's merged model and auth session header", async () => {
+    const { server, seen, baseUrl } = await startGateway();
+    const merged = Object.freeze({ "CommandCode-Session-Id": "operator-chosen" });
+    const target = { ...model, baseUrl, headers: merged };
+    try {
+      const result = await runReview(target, () => "ses_unused", {
+        getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "sk-test", headers: merged }),
+      });
+      assert.strictEqual(result.ok, true, result.error);
+      assert.deepStrictEqual(seen, ["operator-chosen"]);
+    } finally {
+      server.close();
+    }
+  });
+
+  it("still rejects conflicting model and auth session headers", async () => {
+    let calls = 0;
+    const target = { ...model, headers: { "commandcode-session-id": "model-id" } };
+    const result = await runReview(target, () => "valid", {
+      getApiKeyAndHeaders: async () => ({
+        ok: true, apiKey: "sk-test", headers: { "commandcode-session-id": "operator-id" },
+      }),
+      streamSimple: () => { calls++; throw new Error("unexpected transport call"); },
+    });
+    assert.strictEqual(result.ok, false);
+    assert.strictEqual(result.error, "CommandCode requires a valid commandcode-session-id header (duplicate headers)");
+    assert.strictEqual(calls, 0);
+  });
+
   it("accepts ASCII and high bytes in session IDs and operator headers", () => {
     const signal = new AbortController().signal;
     for (const id of ["ses_ascii", "ses_\x80\xff"]) {
