@@ -134,7 +134,7 @@ Optional consolidation settings:
 
 - `consolidationTimeoutMs` defaults to 180,000 ms and applies to both automatic and manual runs. Lower values make loadConfig warn because consolidation includes process boot plus a full LLM turn.
 - `consolidationChunking` defaults to `false`. When `true`, the subprocess path splits stores larger than `consolidationChunkChars` (default 4,000 chars, minimum 500) into bounded head slices that share one overall `consolidationTimeoutMs` budget, reloading from disk between rounds so partial progress is retained. At most 6 rounds run, and progress stops at the capacity goal. Each slice prompt tells the child to modify only listed entries; out-of-scope disappearances are reported, not resurrected.
-- `autoConsolidationWarnOnFailure` defaults to `true` and logs a warning on session console when automatic consolidation fails.
+- `autoConsolidationWarnOnFailure` defaults to `true` and logs one warning on session console when automatic consolidation fails. Failed-proposal warnings include the bounded, sanitized diagnostic already classified for the failure without adding a duplicate sweep note.
 
 ## Direct and subprocess LLM transports
 

@@ -2330,6 +2330,48 @@ describe("automatic overflow sweep", { concurrency: 1 }, () => {
     assert.ok((episode?.cooldownUntil ?? 0) > 0);
   });
 
+  it("includes bounded failure detail in provider and invalid proposal warnings", async (t) => {
+    for (const [reason, message, expected] of [
+      ["provider", "provider refused the proposal request", /provider refused or rejected/],
+      ["invalid", "proposal contains an invalid entry id", /the model returned an invalid proposal/],
+    ] as const) {
+      const h = await createSweepHarness(t);
+      await seedMemoryOverGoal(h.store, ["diagnostic fact one ".repeat(6), "diagnostic fact two ".repeat(6)]);
+      const result = await runAutomaticSweep(h.pi, h.store, h.config, h.dbManager, undefined, undefined, {
+        requestProposal: async () => ({
+          ok: false,
+          reason,
+          message,
+          retryable: false,
+          elapsedMs: 5,
+        }),
+      });
+      assert.equal(result.warnings.length, 1);
+      assert.match(result.warnings[0]!, expected);
+      assert.ok(result.warnings[0]!.includes(` Diagnostic: ${message}`), result.warnings[0]);
+      assert.deepEqual(result.notes, [], "failure diagnostic stays in the warning");
+    }
+  });
+
+  it("sanitizes and bounds failure detail in the warning", async (t) => {
+    const h = await createSweepHarness(t);
+    await seedMemoryOverGoal(h.store, ["sanitized detail fact ".repeat(6)]);
+    const longMessage = `line one\nline two ${"x".repeat(300)}`;
+    const result = await runAutomaticSweep(h.pi, h.store, h.config, h.dbManager, undefined, undefined, {
+      requestProposal: async () => ({
+        ok: false,
+        reason: "provider",
+        message: longMessage,
+        retryable: false,
+        elapsedMs: 5,
+      }),
+    });
+    assert.equal(result.warnings.length, 1);
+    assert.ok(!result.warnings[0]!.includes("\n"), "warning detail is a single line");
+    const expected = (`line one line two ${"x".repeat(300)}`).slice(0, 197) + "...";
+    assert.ok(result.warnings[0]!.endsWith(` Diagnostic: ${expected}`), result.warnings[0]);
+  });
+
   it("honors autoConsolidationWarnOnFailure=false", async (t) => {
     const h = await createSweepHarness(t, { warn: false });
     await seedMemoryOverGoal(h.store, ["warn-disabled fact ".repeat(7)]);

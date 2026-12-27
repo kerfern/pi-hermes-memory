@@ -164,33 +164,47 @@ function retryBackoffMs(retryNumber: number, random: () => number): number {
   return Math.max(0, Math.round(base * jitter));
 }
 
-const MAX_COMMIT_REJECTION_DETAIL_CHARS = 200;
+const MAX_DIAGNOSTIC_DETAIL_CHARS = 200;
 
-function sanitizeCommitRejectionDetail(message: string | undefined): string {
+function sanitizeDiagnosticDetail(message: string | undefined): string {
   if (!message) return "";
   const collapsed = message.replace(/\s+/g, " ").trim();
-  return collapsed.length <= MAX_COMMIT_REJECTION_DETAIL_CHARS
+  return collapsed.length <= MAX_DIAGNOSTIC_DETAIL_CHARS
     ? collapsed
-    : `${collapsed.slice(0, MAX_COMMIT_REJECTION_DETAIL_CHARS - 3)}...`;
+    : `${collapsed.slice(0, MAX_DIAGNOSTIC_DETAIL_CHARS - 3)}...`;
 }
 
-function terminalWarning(toolTarget: ConsolidationToolTarget, reason: ConsolidationFailureCode): string {
+function terminalWarning(
+  toolTarget: ConsolidationToolTarget,
+  reason: ConsolidationFailureCode,
+  diagnostic?: string,
+): string {
+  const detail = sanitizeDiagnosticDetail(diagnostic);
+  let warning: string;
   switch (reason) {
     case "deadline":
-      return `⚠️ Auto-consolidation failed for '${toolTarget}': the consolidation deadline was reached after retries; no further changes were committed.`;
+      warning = `⚠️ Auto-consolidation failed for '${toolTarget}': the consolidation deadline was reached after retries; no further changes were committed.`;
+      break;
     case "provider":
-      return `⚠️ Auto-consolidation failed for '${toolTarget}': the provider refused or rejected the request; no changes were committed.`;
+      warning = `⚠️ Auto-consolidation failed for '${toolTarget}': the provider refused or rejected the request; no changes were committed.`;
+      break;
     case "storage":
-      return `⚠️ Auto-consolidation failed for '${toolTarget}': consolidation storage is unavailable; no untracked merge was started.`;
+      warning = `⚠️ Auto-consolidation failed for '${toolTarget}': consolidation storage is unavailable; no untracked merge was started.`;
+      break;
     case "invalid":
-      return `⚠️ Auto-consolidation failed for '${toolTarget}': the model returned an invalid proposal; no changes were committed.`;
+      warning = `⚠️ Auto-consolidation failed for '${toolTarget}': the model returned an invalid proposal; no changes were committed.`;
+      break;
     case "no-progress":
-      return `⚠️ Auto-consolidation failed for '${toolTarget}': a full pass found no valid shrink; entries may be distinct facts worth keeping — consider manual pruning.`;
+      warning = `⚠️ Auto-consolidation failed for '${toolTarget}': a full pass found no valid shrink; entries may be distinct facts worth keeping — consider manual pruning.`;
+      break;
     case "cancelled":
-      return `⚠️ Auto-consolidation for '${toolTarget}' was cancelled.`;
+      warning = `⚠️ Auto-consolidation for '${toolTarget}' was cancelled.`;
+      break;
     case "unknown":
-      return `⚠️ Auto-consolidation failed for '${toolTarget}': the request ended unexpectedly without cancellation or deadline evidence; no changes were committed.`;
+      warning = `⚠️ Auto-consolidation failed for '${toolTarget}': the request ended unexpectedly without cancellation or deadline evidence; no changes were committed.`;
+      break;
   }
+  return detail ? `${warning} Diagnostic: ${detail}` : warning;
 }
 
 function nextProgressDone(state: ConsolidationCheckpoint, batchLength: number): number {
@@ -688,6 +702,7 @@ const runAutomaticTargetSweepEffect = Effect.fn("consolidationSweep.runTarget")(
       total: number | undefined,
       warningAllowed: boolean,
       note?: string,
+      warningDetail?: string,
     ): Effect.fn.Return<TargetSweepOutcome> {
       const terminalNow = yield* Clock.currentTimeMillis;
       const terminalState: ConsolidationCheckpoint = {
@@ -752,7 +767,7 @@ const runAutomaticTargetSweepEffect = Effect.fn("consolidationSweep.runTarget")(
         ...(note ? { note } : {}),
         ...(warningAllowed && reason !== undefined && reason !== "cancelled"
           && config.autoConsolidationWarnOnFailure !== false
-          ? { warning: terminalWarning(toolTarget, reason) }
+          ? { warning: terminalWarning(toolTarget, reason, warningDetail) }
           : {}),
       };
     });
@@ -965,6 +980,8 @@ const runAutomaticTargetSweepEffect = Effect.fn("consolidationSweep.runTarget")(
                 state!.progress.done,
                 state!.progress.total,
                 true,
+                undefined,
+                outcome.message,
               );
             }
             return yield* finishTerminal(
@@ -974,6 +991,8 @@ const runAutomaticTargetSweepEffect = Effect.fn("consolidationSweep.runTarget")(
               state!.progress.done,
               state!.progress.total,
               true,
+              undefined,
+              outcome.message,
             );
           }
 
@@ -1048,6 +1067,8 @@ const runAutomaticTargetSweepEffect = Effect.fn("consolidationSweep.runTarget")(
             state!.progress.done,
             state!.progress.total,
             true,
+            undefined,
+            outcome.message,
           );
         }
         if (outcome.reason === "invalid" || outcome.reason === "provider" || outcome.reason === "unknown") {
@@ -1058,6 +1079,8 @@ const runAutomaticTargetSweepEffect = Effect.fn("consolidationSweep.runTarget")(
             state!.progress.done,
             state!.progress.total,
             true,
+            undefined,
+            outcome.message,
           );
         }
         return yield* finishTerminal(
@@ -1067,6 +1090,8 @@ const runAutomaticTargetSweepEffect = Effect.fn("consolidationSweep.runTarget")(
           state!.progress.done,
           state!.progress.total,
           true,
+          undefined,
+          outcome.message,
         );
       }
 
@@ -1274,7 +1299,7 @@ const runAutomaticTargetSweepEffect = Effect.fn("consolidationSweep.runTarget")(
           return { disposition: "deferred" as const, progressMade, reload: progressMade, progress };
         }
         if (commit.reason === "storage") return yield* storageFailure(true);
-        const rejectionDetail = sanitizeCommitRejectionDetail(commit.message);
+        const rejectionDetail = sanitizeDiagnosticDetail(commit.message);
         const rejectionNote = `Overflow consolidation for '${toolTarget}' rejected the proposed edits (${commit.reason})`
           + (rejectionDetail ? `: ${rejectionDetail}` : ".");
         return yield* finishTerminal(
