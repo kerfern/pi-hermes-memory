@@ -128,7 +128,7 @@ Replacing an entry SHALL normalize `oldText`, require non-empty inputs, match de
 - **THEN** the failure is `Replacement would put memory at <newTotal>/<limit> chars. Shorten or remove other entries first.` and the file is unchanged
 
 ### Requirement: Whole-entry replacement validation
-Replacing an entry SHALL refuse content that omits any sibling fact: for multi-line entries each non-empty line is a unit, and for single-line entries each sentence split after `.`/`!`/`?`/`;` plus whitespace or CJK `。`/`！`/`？`/`；` is a unit; omitted units SHALL fail with `Refusing replace`.
+Manual replace and atomic mutation plans SHALL refuse content that omits any sibling fact: for multi-line entries each non-empty line is a unit, and for single-line entries each sentence split after `.`/`!`/`?`/`;` plus whitespace or CJK `。`/`！`/`？`/`；` is a unit; omitted units SHALL fail with `Refusing replace`. Automatic overflow consolidation replacing exact presented whole entries under a net shrink is exempt.
 #### Scenario: Multi-line fragment replacement is refused
 - **WHEN** a multi-line entry (`Name`, `OS`, `Preference`) is replaced using only the `Name` line and its value
 - **THEN** the replacement fails with `Refusing replace: the matched entry has 3 lines, but 'content' does not include 2 of them`
@@ -148,6 +148,9 @@ Replacing an entry SHALL refuse content that omits any sibling fact: for multi-l
 #### Scenario: Batch plan enforces the same rule
 - **WHEN** a batch mutation plan replace would drop sibling facts
 - **THEN** the plan fails with `Refusing replace` and file bytes remain unchanged
+#### Scenario: Automatic consolidation may shorten a whole entry
+- **WHEN** automatic overflow consolidation replaces an exact presented multi-sentence or multi-line entry with a net-shrinking rewrite that omits original units
+- **THEN** the batch commits without a `Refusing replace` failure and the store shrinks
 
 ### Requirement: Replacement duplicate protection
 Replacement SHALL fail with `Replacement would create a duplicate entry.` when the new text equals another entry in the same target/scope, while allowing identical-text no-op replacement, preserving distinct project-scoped failure copies, and allowing an earlier explicit remove in a plan to clear the conflict.

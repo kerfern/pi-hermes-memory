@@ -354,7 +354,7 @@ Policy-only overflow sweeps SHALL always request proposals without mutation tool
 - **THEN** the next request uses a smaller whole-entry batch when possible and stays within the request and retry limits
 
 #### Scenario: Budget exhausted
-- **WHEN** less than ten seconds remain with eligible batches pending
+- **WHEN** less than ten seconds remain with eligible batches pending and fewer than six requests have been used
 - **THEN** the episode pauses without consuming the terminal cooldown or warning twice
 
 ### Requirement: Scope and revision checks
@@ -424,3 +424,37 @@ Only the current owner of a store and target SHALL publish a merge or advance it
 #### Scenario: Manual request observes active sweep
 - **WHEN** a user runs /memory-consolidate while another process is merging the same target
 - **THEN** the command shows that target's available progress without starting a competing merge
+
+### Requirement: Automatic consolidation accepts condensed whole-entry rewrites
+Automatic policy-only overflow consolidation SHALL accept a net-shrinking batch that replaces exact presented whole entries with shorter rewrites even when the replacement contains no verbatim sibling sentence or line; the whole-entry loss guard SHALL remain enforced for manual replace and atomic plans.
+
+#### Scenario: Multi-unit shortening replacement commits
+- **WHEN** an over-goal sweep replaces a multi-sentence or multi-line presented entry with a shorter rewrite sharing no verbatim sentences or lines and the batch shrinks encoded usage
+- **THEN** the batch commits, the Markdown store shrinks, and the episode completes without an invalid-proposal warning
+
+### Requirement: Sweep notes include commit rejection details
+Automatic policy-only overflow consolidation SHALL record a commit rejection's underlying message in a sweep note while keeping the sanitized warning text for invalid proposals.
+
+#### Scenario: Unsafe commit rejection is diagnosed
+- **WHEN** a parsed proposal is rejected during commit as unsafe or invalid
+- **THEN** the sweep warning remains the sanitized invalid-proposal warning
+- **AND** the sweep note includes the commit reason and message collapsed to one bounded line
+
+### Requirement: Request-cap cooldown
+Once a trigger has spent its six-request cap, automatic overflow consolidation SHALL persist a cooldown of one overflow cooldown window from the pause time on request-cap, deadline, or retry pauses, and SHALL NOT label cap-coincident pauses as provider or deadline failures. The existing bounded Retry-After parser contract remains: Retry-After values are clamped to 10 minutes before comparison, so a provider deadline longer than that bound is not preserved and the overflow cooldown may be longer.
+
+#### Scenario: Request cap exhausted
+- **WHEN** a trigger has used six requests and pauses at the request cap, deadline, or retry path
+- **THEN** the episode remains open and its next eligible time is at least one overflow cooldown window after the pause
+- **AND** an immediate retrigger makes zero requests and the episode resumes from its saved cursor after the cooldown expires
+
+#### Scenario: Retry-After within the bounded parser contract
+- **WHEN** a trigger reaches the request cap on a retry pause with a Retry-After at the 10-minute parser bound, shorter than the overflow cooldown window
+- **THEN** the episode's next eligible time is one overflow cooldown window after the pause
+
+### Requirement: Actionable failure diagnostic
+A failed automatic consolidation warning SHALL include the bounded, sanitized failure detail supplied for that result, while still emitting at most one warning per failed target and never duplicating the detail as a sweep note. Details SHALL collapse whitespace and be capped at 200 characters with an ellipsis when truncated.
+
+#### Scenario: Failed proposal detail
+- **WHEN** an automatic proposal fails with a classified provider or invalid-proposal diagnostic and warnings are enabled
+- **THEN** the single warning includes that diagnostic without adding a sweep note
