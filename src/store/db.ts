@@ -245,6 +245,11 @@ export class DatabaseManager {
     return String(err);
   }
 
+  /** True when this manager already holds an open database handle. */
+  isOpen(): boolean {
+    return this.db !== null;
+  }
+
   /**
    * Get the database instance. Creates/opens on first call.
    */

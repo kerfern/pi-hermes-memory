@@ -1,7 +1,12 @@
 import { describe, it, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
 import { setupSessionFlush, remainingFlushTimeoutMs, resolveFlushHandoff } from "../../src/handlers/session-flush.js";
+import { DatabaseManager } from "../../src/store/db.js";
+import { syncMemoryEntry } from "../../src/store/sqlite-memory-store.js";
 import { resolveWatchedChildPiInvocation } from "../../src/handlers/pi-child-process.js";
 import { DIRECT_FLUSH_SYSTEM_PROMPT, FLUSH_PROMPT } from "../../src/constants.js";
 import type { MemoryConfig } from "../../src/types.js";
@@ -768,7 +773,10 @@ describe("compact flush budget", () => {
       config,
       null,
       null,
-      makeDirectDeps({ ok: true, appliedCount: 1 }),
+      {
+        now: () => 0,
+        ...makeDirectDeps({ ok: true, appliedCount: 1 }),
+      },
     );
 
     await primeFlushReady(mockPi.handlers);
@@ -780,6 +788,120 @@ describe("compact flush budget", () => {
     assert.equal(options.timeoutMs, 120_000);
     assert.equal(mockPi.execCalls.length, 0);
     assert.equal(notifications.length, 0);
+  });
+
+  it("skips direct completion when selection consumes the full flush budget", async () => {
+    const clock = { t: 0 };
+    const { ctx, notifications } = flushCtxWithNotify();
+    const delayedStore = {
+      getMemoryEntries: () => {
+        clock.t += 60_000;
+        return [];
+      },
+      getUserEntries: () => [],
+    };
+    setupSessionFlush(
+      mockPi.pi,
+      delayedStore as any,
+      null,
+      defaultConfig({ reviewTransport: "direct", flushCompactTimeoutMs: 60_000 }),
+      null,
+      null,
+      {
+        now: () => clock.t,
+        runDirectMemoryCompletion: async (...args: unknown[]) => {
+          directCalls.push(args);
+          return { ok: true, appliedCount: 1 };
+        },
+      },
+    );
+
+    await primeFlushReady(mockPi.handlers);
+    await emit(mockPi.handlers, "session_before_compact", { signal: undefined }, ctx);
+
+    assert.equal(directCalls.length, 0, "exhausted selection must skip direct completion");
+    assert.equal(mockPi.execCalls.length, 0, "exhausted selection must skip subprocess fallback");
+    assert.equal(notifications.length, 1);
+    assert.match(notifications[0].message, /timed out after 60000ms/);
+  });
+
+  it("passes remaining flush budget after selection consumes time", async () => {
+    const clock = { t: 0 };
+    const { ctx, notifications } = flushCtxWithNotify();
+    const delayedStore = {
+      getMemoryEntries: () => {
+        clock.t += 12_000;
+        return [];
+      },
+      getUserEntries: () => [],
+    };
+    setupSessionFlush(
+      mockPi.pi,
+      delayedStore as any,
+      null,
+      defaultConfig({ reviewTransport: "direct", flushCompactTimeoutMs: 60_000 }),
+      null,
+      null,
+      {
+        now: () => clock.t,
+        runDirectMemoryCompletion: async (...args: unknown[]) => {
+          directCalls.push(args);
+          return { ok: true, appliedCount: 1 };
+        },
+      },
+    );
+
+    await primeFlushReady(mockPi.handlers);
+    await emit(mockPi.handlers, "session_before_compact", { signal: undefined }, ctx);
+
+    assert.equal(directCalls.length, 1);
+    const options = directCalls[0][3] as { timeoutMs: number };
+    assert.equal(options.timeoutMs, 48_000);
+    assert.equal(mockPi.execCalls.length, 0);
+    assert.equal(notifications.length, 0);
+  });
+
+  it("starts the direct deadline timer after selection and aborts at the true deadline", async () => {
+    const clock = { t: 0 };
+    const { ctx } = flushCtxWithNotify();
+    const delayedStore = {
+      getMemoryEntries: () => {
+        clock.t += 59_950;
+        return [];
+      },
+      getUserEntries: () => [],
+    };
+    let directSignal: AbortSignal | undefined;
+    setupSessionFlush(
+      mockPi.pi,
+      delayedStore as any,
+      null,
+      defaultConfig({ reviewTransport: "direct", flushCompactTimeoutMs: 60_000 }),
+      null,
+      null,
+      {
+        now: () => clock.t,
+        runDirectMemoryCompletion: async (...args: unknown[]) => {
+          directCalls.push(args);
+          const options = args[3] as { signal?: AbortSignal };
+          directSignal = options.signal;
+          if (!directSignal?.aborted) {
+            await Promise.race([
+              new Promise<void>((resolve) => directSignal?.addEventListener("abort", () => resolve(), { once: true })),
+              new Promise<void>((resolve) => setTimeout(resolve, 1_000)),
+            ]);
+          }
+          return { ok: false, appliedCount: 0, fallbackReason: "aborted" };
+        },
+      },
+    );
+
+    await primeFlushReady(mockPi.handlers);
+    await emit(mockPi.handlers, "session_before_compact", { signal: undefined }, ctx);
+
+    assert.equal(directCalls.length, 1);
+    assert.equal(directSignal?.aborted, true, "direct signal must abort at the remaining 50ms deadline");
+    assert.equal(mockPi.execCalls.length, 0);
   });
 
   it("fast parse_error hands the child leftover, not a second copy of the budget", async () => {
@@ -1021,7 +1143,10 @@ describe("compact flush budget", () => {
       defaultConfig(),
       null,
       null,
-      makeDirectDeps({ ok: true, appliedCount: 1 }),
+      {
+        now: () => 0,
+        ...makeDirectDeps({ ok: true, appliedCount: 1 }),
+      },
     );
 
     await primeFlushReady(mockPi.handlers);
@@ -1185,3 +1310,84 @@ describe("shutdown flush budget", () => {
   });
 });
 
+
+
+describe("bounded flush prompt selection", () => {
+  let mockPi: MockSessionFlushPi;
+
+  beforeEach(() => {
+    mockPi = createMockPi();
+    directCalls = [];
+  });
+
+  it("leaves subprocess flush prompts free of bounded memory injection", async () => {
+    const flushStore = {
+      getMemoryEntries: () => ["alpha stored memory"],
+      getUserEntries: () => ["alpha stored user"],
+    };
+    setupSessionFlush(
+      mockPi.pi,
+      flushStore as any,
+      null,
+      defaultConfig({ reviewTransport: "subprocess", memoryMode: "policy-only" }),
+    );
+    await primeFlushReady(mockPi.handlers);
+    const branch = mockBranch(8);
+    branch[0].message.content[0].text = "please use alpha package";
+    await emit(
+      mockPi.handlers,
+      "session_before_compact",
+      { signal: undefined },
+      { sessionManager: { getBranch: () => branch } },
+    );
+
+    assert.equal(mockPi.execCalls.length, 1);
+    const message = flushMessage(mockPi.execCalls[0]);
+    assert.ok(message.includes(FLUSH_PROMPT));
+    assert.ok(message.includes("please use alpha package"));
+    assert.equal(message.includes("alpha stored memory"), false);
+    assert.equal(message.includes("alpha stored user"), false);
+    assert.equal(message.includes("<memory-context>"), false);
+  });
+
+  it("wires bounded policy-only selection into direct flush prompts", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "bounded-flush-"));
+    const db = new DatabaseManager(dir);
+    try {
+      const matching = "alpha package guide";
+      const newer = "beta unrelated note";
+      syncMemoryEntry(db, { content: matching, target: "memory" });
+      syncMemoryEntry(db, { content: newer, target: "memory" });
+      const flushStore = {
+        getMemoryEntries: () => [matching, newer],
+        getUserEntries: () => [],
+      } as any;
+      setupSessionFlush(
+        mockPi.pi,
+        flushStore,
+        null,
+        defaultConfig({ reviewTransport: "direct", memoryMode: "policy-only" }),
+        db,
+        null,
+        makeDirectDeps({ ok: true, appliedCount: 1 }),
+      );
+      await primeFlushReady(mockPi.handlers);
+      const branch = mockBranch(8);
+      branch[0].message.content[0].text = "please use alpha package";
+      await emit(
+        mockPi.handlers,
+        "session_before_compact",
+        { signal: undefined },
+        { sessionManager: { getBranch: () => branch } },
+      );
+
+      const options = directCalls[0][3] as { userPrompt: string };
+      assert.match(options.userPrompt, /<memory-context>/);
+      assert.ok(options.userPrompt.includes(matching));
+      assert.equal(options.userPrompt.includes(newer), false);
+    } finally {
+      db.close();
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+});

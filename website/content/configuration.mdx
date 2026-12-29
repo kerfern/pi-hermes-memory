@@ -88,6 +88,8 @@ The example below lists the documented settings. Model names and child extension
 | `failureInjectionMaxAgeDays` | `7` | Legacy mode only: maximum age in days for injected failure memories |
 | `failureInjectionMaxEntries` | `5` | Legacy mode only: maximum number of failure memories to inject |
 
+In `policy-only` mode, background review, correction capture, and direct session flush prompts use bounded, relevance-selected snapshots of up to 2,000 characters per scope; `legacy-inject` keeps full snapshots. See [Bounded memory context in policy-only mode](./learning.mdx#bounded-memory-context-in-policy-only-mode).
+
 ### Storage and skills
 
 | Setting | Default | Description |

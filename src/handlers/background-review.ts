@@ -20,6 +20,7 @@ import { MemoryStore } from "../store/memory-store.ts";
 import { scanContent } from "../store/content-scanner.ts";
 import { fenceMemoryContext } from "../prompt-context.ts";
 import { DatabaseManager } from "../store/db.ts";
+import { searchMemories } from "../store/sqlite-memory-store.ts";
 import type { MemoryConfig } from "../types.ts";
 import type { EnsureMemoryReady } from "../memory-initialization.ts";
 import { applyRecentMessageLimit, collectMessageParts } from "./message-parts.ts";
@@ -57,7 +58,126 @@ export interface ReviewPromptInput {
   currentFailures?: string;
 }
 
-const REVIEW_FAILURE_MAX_CHARS = 2_000;
+const PROMPT_MEMORY_SECTION_BUDGET_CHARS = 2_000;
+const REVIEW_FAILURE_MAX_CHARS = PROMPT_MEMORY_SECTION_BUDGET_CHARS;
+const RESERVED_MEMORY_FENCE_PATTERN = /<\s*\/?\s*memory-context\b|═══\s*END\s*MEMORY\s*═══/i;
+
+export interface PromptMemoriesInput {
+  store: Pick<MemoryStore, "getMemoryEntries" | "getUserEntries">;
+  projectStore: Pick<MemoryStore, "getMemoryEntries"> | null;
+  config: MemoryConfig;
+  dbManager?: DatabaseManager | null;
+  projectName?: string | null;
+  query: string;
+}
+
+export interface PromptMemoriesSelection {
+  currentMemory: string;
+  currentUser: string;
+  currentProject: string | null;
+}
+
+function selectScopeEntries(
+  entries: string[],
+  options: {
+    query: string;
+    dbManager?: DatabaseManager | null;
+    target: "memory" | "user" | "project";
+    project?: string | null;
+    databaseState?: { failed: boolean };
+  },
+): string {
+  if (entries.length === 0) return "";
+  const { query, dbManager, target, project, databaseState } = options;
+  const available = new Set(entries);
+  const selected: string[] = [];
+  let remaining = PROMPT_MEMORY_SECTION_BUDGET_CHARS;
+
+  const appendWholeEntry = (entry: string): boolean => {
+    if (!entry || !available.has(entry) || selected.includes(entry)) return false;
+    const length = entry.length + (selected.length > 0 ? ENTRY_DELIMITER.length : 0);
+    if (length > remaining) return false;
+    if (RESERVED_MEMORY_FENCE_PATTERN.test(entry) || scanContent(entry)) return false;
+    selected.push(entry);
+    remaining -= length;
+    return true;
+  };
+
+  if (dbManager && dbManager.isOpen() && !databaseState?.failed && query.trim().length > 0) {
+    const searchableProject = target === "user" ? null : project;
+    try {
+      const hits = searchMemories(dbManager, query, {
+        target,
+        project: searchableProject,
+        limit: Math.max(entries.length, 10),
+      });
+      for (const hit of hits) {
+        if (remaining <= 0) break;
+        appendWholeEntry(hit.content);
+      }
+    } catch {
+      // Search is an optional ranking path; snapshot fallback below remains available.
+      if (databaseState) databaseState.failed = true;
+    }
+  }
+
+  if (selected.length === 0) {
+    for (let index = entries.length - 1; index >= 0; index--) {
+      if (remaining <= 0) break;
+      appendWholeEntry(entries[index]);
+    }
+  }
+
+  return selected.join(ENTRY_DELIMITER);
+}
+
+export function selectPromptMemories(input: PromptMemoriesInput): PromptMemoriesSelection {
+  const memoryEntries = input.store.getMemoryEntries();
+  const userEntries = input.store.getUserEntries();
+  const projectEntries = input.projectStore ? input.projectStore.getMemoryEntries() : null;
+
+  if (input.config.memoryMode !== "policy-only") {
+    return {
+      currentMemory: memoryEntries.join(ENTRY_DELIMITER),
+      currentUser: userEntries.join(ENTRY_DELIMITER),
+      currentProject: projectEntries === null ? null : projectEntries.join(ENTRY_DELIMITER),
+    };
+  }
+
+  const query = input.query;
+  const dbManager = input.dbManager ?? null;
+  const activeProjectName = input.projectName ?? null;
+  const databaseState = { failed: false };
+  const memory = selectScopeEntries(memoryEntries, {
+    query,
+    dbManager,
+    target: "memory",
+    project: null,
+    databaseState,
+  });
+  const user = selectScopeEntries(userEntries, {
+    query,
+    dbManager,
+    target: "user",
+    project: null,
+    databaseState,
+  });
+  const project = projectEntries === null
+    ? null
+    : selectScopeEntries(projectEntries, {
+        query,
+        dbManager: activeProjectName ? dbManager : null,
+        target: "project",
+        project: activeProjectName ?? null,
+        databaseState,
+      });
+
+  return {
+    currentMemory: memory ? fenceMemoryContext(memory) : "",
+    currentUser: user ? fenceMemoryContext(user) : "",
+    currentProject: project === null ? null : project ? fenceMemoryContext(project) : "",
+  };
+}
 
 function formatExistingFailures(entries: string[]): string {
   const selected: string[] = [];
@@ -240,14 +360,20 @@ export function setupBackgroundReview(
         catch: error => error,
       }),
     );
+    if (sessionCancelled()) return;
     const failureEntries = Result.isFailure(diskFailures)
       ? store.getFailureEntriesForProject(activeProjectName)
       : diskFailures.success;
     const promptInput: ReviewPromptInput = {
       parts,
-      currentMemory: store.getMemoryEntries().join("\n§\n"),
-      currentUser: store.getUserEntries().join("\n§\n"),
-      currentProject: activeProjectStore ? activeProjectStore.getMemoryEntries().join("\n§\n") : null,
+      ...selectPromptMemories({
+        store,
+        projectStore: activeProjectStore,
+        config,
+        dbManager,
+        projectName: activeProjectName,
+        query: parts.join("\n\n"),
+      }),
       currentFailures: formatExistingFailures(failureEntries),
     };
     const subprocessPrompt = buildSubprocessReviewPrompt(promptInput);

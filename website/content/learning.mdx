@@ -63,7 +63,7 @@ Typical behavior:
 | "no worries" | Not a correction — ignored |
 | "actually looks great" | Not a correction — ignored |
 
-The detector queues the correction when the user message ends and acts at the end of the turn so it has the surrounding conversation context. Saves are rate limited to one per three turns. The save uses the configured LLM transport to decide whether to add or replace memory and emits a "Correction detected — memory updated" notification when it saved something. Separately, the directive text is also saved as a failure memory with category `correction` and reason "User corrected the agent", scoped to the active project when one exists.
+The detector queues the correction when the user message ends and acts at the end of the turn so it has the surrounding conversation context. Saves are rate limited to one per three turns. The save uses the configured LLM transport to decide whether to add or replace memory and emits a "Correction detected — memory updated" notification when it saved something. In `policy-only` mode the direct and subprocess save prompts use the bounded memory snapshot described under [Bounded memory context in policy-only mode](#bounded-memory-context-in-policy-only-mode). Separately, the directive text is also saved as a failure memory with category `correction` and reason "User corrected the agent", scoped to the active project when one exists.
 
 Configuration options:
 
@@ -82,7 +82,7 @@ Triggers are activity-based, not just turn-based:
 
 Both counters reset after each review trigger. A review also waits until there have been at least three user turns in the session and does not start while another review is already active. If messages cannot be counted for tool calls, the turn threshold still applies.
 
-A review collects conversation parts, current memory, the user profile, and active project memory, asks the configured LLM for memory operations, and applies them through the same memory tools and stores. When at least one entry is saved, Pi shows "Memory auto-reviewed and updated". If both transports fail, a warning names the direct failure and the subprocess failure and suggests checking the active model/provider or setting `llmModelOverride`.
+A review collects conversation parts, current memory, the user profile, active project memory, and existing failure context, asks the configured LLM for memory operations, and applies them through the same memory tools and stores. In `policy-only` mode the memory scopes use the bounded selection described under [Bounded memory context in policy-only mode](#bounded-memory-context-in-policy-only-mode); `legacy-inject` keeps full snapshots. When at least one entry is saved, Pi shows "Memory auto-reviewed and updated". If both transports fail, a warning names the direct failure and the subprocess failure and suggests checking the active model/provider or setting `llmModelOverride`.
 
 Related settings include `reviewRecentMessages` (number of recent conversation messages included; `0` means all) and `reviewTransport` (described below).
 
@@ -140,6 +140,16 @@ Optional consolidation settings:
 
 Background review, session flush (before compaction and shutdown), correction save, and the manual `/memory-consolidate` command all use the same LLM transport choice. By default `reviewTransport` is `"direct"`.
 
+### Bounded memory context in policy-only mode
+
+In `policy-only` mode, background review, correction capture (both transports), and the direct session-flush prompt include a compact context snapshot instead of full stores. Each of the global memory, user profile, and active project scopes is capped at 2,000 characters and filled with whole entries only:
+
+- When SQLite is open and the query is non-empty, hits are ranked with `memory_search` using the transcript (or correction plus recent messages) as the query. A hit is included only if its exact text is still in the store snapshot.
+- If search is unavailable or returns no usable hits, the newest whole entries fill the remaining budget.
+- Entries that fail content scanning, contain reserved memory-context fences, or exceed the budget are skipped; selected entries are wrapped in `<memory-context>` tags.
+
+`legacy-inject` keeps the full memory, user profile, and project snapshots in these prompts. Existing failure context included in background review is separately capped at 2,000 characters of clean recent entries. The subprocess session-flush fallback prompt stays conversation-only.
+
 ### Direct transport (default)
 
 Direct mode runs an in-process completion through Pi's model side-channel (`completeSimple`, or `modelRegistry.streamSimple` when the host provides it). It sends a small JSON-only prompt and applies returned memory operations directly in the extension, without spawning a child `pi` process. This keeps the main session's system prompt, tools, and LLM prefix cache intact and avoids subprocess startup cost and argv concerns on the common path.
@@ -156,7 +166,7 @@ The subprocess path runs `pi -p --no-session` with a prompt built for the operat
 - Child processes skip the injected memory policy in policy-only mode because that policy advertises tools a child cannot call. In legacy-inject mode they still receive the injected memory and project blocks. Standing instructions apply in both modes, including the standing instructions block for children in policy-only mode.
 - Children keep your current project working directory, because the memory tools bind the project store from it. With file and shell tools unreachable, they can only write memory entries.
 - Child extension loading uses `--no-extensions` plus only this extension and configured or detected provider/auth adapter sources, so settings.json packages do not leak into the child while subscription auth adapters still work.
-- Prompts (which can include current memory, profile, project memory, and transcript excerpts) are passed through a private temporary file rather than the command line and deleted after the child exits.
+- Prompts (which can include bounded memory, profile, project context, and transcript excerpts; the session-flush fallback prompt is conversation-only) are passed through a private temporary file rather than the command line and deleted after the child exits.
 - Child process trees are wrapped in a watchdog that enforces the timeout and escalates from `SIGTERM` to a whole-tree `SIGKILL` if a child ignores termination.
 
 Set `reviewTransport` only when you need to override the default:

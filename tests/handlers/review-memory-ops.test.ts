@@ -161,6 +161,137 @@ describe("provider auth resolution", () => {
     assert.deepStrictEqual(usedKeys, ["current-key"]);
   });
 
+  it("returns aborted without waiting for a stalled auth lookup when the signal aborts", async () => {
+    const controller = new AbortController();
+    const authEntered = Promise.withResolvers<void>();
+    let completeCalls = 0;
+    const modelRegistry = {
+      getApiKeyAndHeaders: () => {
+        authEntered.resolve();
+        return new Promise(() => {});
+      },
+      getAll: () => [mockModel(false)],
+      getAvailable: () => [mockModel(false)],
+    };
+    const completion = runDirectMemoryCompletion(
+      { model: mockModel(false), modelRegistry } as never,
+      null as never,
+      null,
+      { ...directOptions(), signal: controller.signal },
+      null,
+      null,
+      { completeSimple: (async () => { completeCalls++; return emptyOperations; }) as never },
+    );
+    await authEntered.promise;
+    controller.abort();
+    const result = await Promise.race([
+      completion,
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error("stalled auth blocked abort")), 250)),
+    ]);
+
+    assert.deepStrictEqual(result, { ok: false, appliedCount: 0, fallbackReason: "aborted" });
+    assert.equal(completeCalls, 0);
+  });
+
+  it("allows an in-flight publication to settle after the caller aborts", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "review-publication-"));
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    try {
+      const store = new MemoryStore({
+        memoryDir: tmpDir,
+        memoryCharLimit: 5000,
+        userCharLimit: 5000,
+        autoConsolidate: true,
+      });
+      await store.loadFromDisk();
+      const originalSave = (store as any).saveToDisk.bind(store);
+      (store as any).saveToDisk = async (target: "memory" | "user" | "failure") => {
+        if (target === "memory") {
+          entered.resolve();
+          await release.promise;
+        }
+        await originalSave(target);
+      };
+      const controller = new AbortController();
+      const modelRegistry = {
+        getApiKeyAndHeaders: async () => ({ ok: true as const, apiKey: "published-key" }),
+        getAll: () => [mockModel(false)],
+        getAvailable: () => [mockModel(false)],
+      };
+      const complete = async () => ({
+        stopReason: "stop",
+        content: [{
+          type: "text",
+          text: JSON.stringify({
+            operations: [{ action: "add", target: "memory", content: "published after abort" }],
+          }),
+        }],
+      });
+      const completion = runDirectMemoryCompletion(
+        { model: mockModel(false), modelRegistry } as never,
+        store,
+        null,
+        { ...directOptions(), signal: controller.signal },
+        null,
+        null,
+        { completeSimple: complete as never },
+      );
+      let settled = false;
+      const tracked = completion.then(
+        (result) => { settled = true; return result; },
+        (error) => { settled = true; throw error; },
+      );
+      completion.catch(() => {});
+      await entered.promise;
+      controller.abort();
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      assert.equal(settled, false, "caller abort must not interrupt an in-flight publication");
+      release.resolve();
+      const result = await Promise.race([
+        tracked,
+        new Promise<never>((_, reject) => setTimeout(() => reject(new Error("publication blocked abort")), 500)),
+      ]);
+
+      assert.deepStrictEqual(result, { ok: true, appliedCount: 1 });
+      assert.ok(store.getMemoryEntries().some((entry) => entry.includes("published after abort")));
+      const disk = await fs.readFile(path.join(tmpDir, "MEMORY.md"), "utf8");
+      assert.match(disk, /published after abort/);
+    } finally {
+      release.resolve();
+      await rmTestDir(tmpDir);
+    }
+  });
+
+  it("returns aborted when auth lookup synchronously triggers caller abort before settling", async () => {
+    const controller = new AbortController();
+    let completeCalls = 0;
+    const modelRegistry = {
+      getApiKeyAndHeaders: () => {
+        controller.abort();
+        return new Promise(() => {});
+      },
+      getAll: () => [mockModel(false)],
+      getAvailable: () => [mockModel(false)],
+    };
+    const completion = runDirectMemoryCompletion(
+      { model: mockModel(false), modelRegistry } as never,
+      null as never,
+      null,
+      { ...directOptions(), signal: controller.signal },
+      null,
+      null,
+      { completeSimple: (async () => { completeCalls++; return emptyOperations; }) as never },
+    );
+    const result = await Promise.race([
+      completion,
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error("synchronous abort blocked completion")), 250)),
+    ]);
+
+    assert.deepStrictEqual(result, { ok: false, appliedCount: 0, fallbackReason: "aborted" });
+    assert.equal(completeCalls, 0);
+  });
+
   it("runs direct review with header-only OAuth request auth", async () => {
     const headers = {
       Authorization: "Bearer kimi-oauth-token",
@@ -532,6 +663,39 @@ describe("fallback model chain", () => {
     assert.strictEqual(chain.authCalls, 1);
   });
 
+  it("interrupts an abort-ignoring fallback provider when the caller aborts", async () => {
+    const caller = new AbortController();
+    const fallbackEntered = Promise.withResolvers<void>();
+    const attempted: string[] = [];
+    const complete = async (model: Model<Api>) => {
+      attempted.push(model.id);
+      if (model.id === "m1") {
+        return { stopReason: "error", errorMessage: "transient provider failure" };
+      }
+      fallbackEntered.resolve();
+      await new Promise(() => {});
+    };
+    const chain = twoModelRegistry();
+    const completion = runDirectMemoryCompletion(
+      { model: undefined, modelRegistry: chain.registry } as never,
+      null as never,
+      null,
+      { ...chainOptions(caller.signal), timeoutMs: 1_000 },
+      null,
+      null,
+      { completeSimple: complete as never },
+    );
+    await fallbackEntered.promise;
+    caller.abort();
+    const result = await Promise.race([
+      completion,
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error("fallback overran deadline")), 250)),
+    ]);
+
+    assert.deepStrictEqual(result, { ok: false, appliedCount: 0, fallbackReason: "aborted" });
+    assert.deepStrictEqual(attempted, ["m1", "m2"]);
+  });
+
   it("still tries the next model after a per-model timeout while the caller is alive", async () => {
     const caller = new AbortController();
     const attempted: string[] = [];
@@ -666,6 +830,249 @@ describe("applyReviewOperations", () => {
     assert.strictEqual(result.appliedCount, 1);
     assert.strictEqual(result.skippedCount, 0);
     assert.ok(store.getMemoryEntries().some((entry) => entry.includes("prefers biome over eslint")));
+  });
+
+  it("preserves applied count when a later operation rejects after cancellation", async () => {
+    const controller = new AbortController();
+    const applied: string[] = [];
+    const store = {
+      add: async (_target: string, content: string) => {
+        if (applied.length === 0) {
+          applied.push(content);
+          return { success: true, message: "Entry added." };
+        }
+        controller.abort();
+        throw new Error("Memory mutation already in progress for MEMORY.md");
+      },
+    } as unknown as MemoryStore;
+    const modelRegistry = {
+      getApiKeyAndHeaders: async () => ({ ok: true as const, apiKey: "sk-test" }),
+      getAll: () => [mockModel(false)],
+      getAvailable: () => [mockModel(false)],
+    };
+    const complete = async () => ({
+      stopReason: "stop",
+      content: [{
+        type: "text",
+        text: JSON.stringify({
+          operations: [
+            { action: "add", target: "memory", content: "first mutation committed" },
+            { action: "add", target: "memory", content: "second mutation blocked" },
+          ],
+        }),
+      }],
+    });
+
+    const result = await runDirectMemoryCompletion(
+      { model: mockModel(false), modelRegistry } as never,
+      store,
+      null,
+      { userPrompt: "u", systemPrompt: "s", config: {}, signal: controller.signal },
+      null,
+      null,
+      { completeSimple: complete as never },
+    );
+
+    assert.deepStrictEqual(result, { ok: true, appliedCount: 1 });
+    assert.deepStrictEqual(applied, ["first mutation committed"]);
+  });
+
+  it("preserves applied count and skips fallback models when a later operation rejects before cancellation", async () => {
+    const controller = new AbortController();
+    const applied: string[] = [];
+    let completeCalls = 0;
+    const store = {
+      add: async (_target: string, content: string) => {
+        if (applied.length === 0) {
+          applied.push(content);
+          return { success: true, message: "Entry added." };
+        }
+        throw new Error("Memory mutation already in progress for MEMORY.md");
+      },
+    } as unknown as MemoryStore;
+    const m1 = { id: "m1", provider: "p1", api: "openai-completions", reasoning: false } as Model<Api>;
+    const m2 = { id: "m2", provider: "p2", api: "openai-completions", reasoning: false } as Model<Api>;
+    const chainRegistry = {
+      getApiKeyAndHeaders: async () => ({ ok: true as const, apiKey: "sk-test" }),
+      getAll: () => [m1, m2],
+      getAvailable: () => [m1, m2],
+    };
+    const complete = async (model: Model<Api>) => {
+      completeCalls++;
+      if (model.id === "m1") {
+        return {
+          stopReason: "stop",
+          content: [{
+            type: "text",
+            text: JSON.stringify({
+              operations: [
+                { action: "add", target: "memory", content: "first mutation committed" },
+                { action: "add", target: "memory", content: "second mutation blocked" },
+              ],
+            }),
+          }],
+        };
+      }
+      controller.abort();
+      return { stopReason: "aborted", content: [] };
+    };
+
+    const result = await runDirectMemoryCompletion(
+      { model: m1, modelRegistry: chainRegistry } as never,
+      store,
+      null,
+      {
+        userPrompt: "u",
+        systemPrompt: "s",
+        config: { llmModelOverride: "p1/m1", llmFallbackModels: ["p2/m2"] },
+        signal: controller.signal,
+      },
+      null,
+      null,
+      { completeSimple: complete as never },
+    );
+
+    assert.deepStrictEqual(result, { ok: true, appliedCount: 1 });
+    assert.equal(completeCalls, 1, "committed operations must prevent fallback replay");
+    assert.deepStrictEqual(applied, ["first mutation committed"]);
+  });
+
+  it("allows fallback when a duplicate no-op is followed by a rejection", async () => {
+    const controller = new AbortController();
+    const applied: string[] = [];
+    let completeCalls = 0;
+    const store = {
+      add: async (_target: string, content: string) => {
+        if (content === "duplicate entry") {
+          return { success: true, message: "Entry already exists (no duplicate added).", changed: false };
+        }
+        if (content === "blocked after duplicate") {
+          throw new Error("Memory mutation already in progress for MEMORY.md");
+        }
+        applied.push(content);
+        return { success: true, message: "Entry added." };
+      },
+    } as unknown as MemoryStore;
+    const m1 = { id: "m1", provider: "p1", api: "openai-completions", reasoning: false } as Model<Api>;
+    const m2 = { id: "m2", provider: "p2", api: "openai-completions", reasoning: false } as Model<Api>;
+    const chainRegistry = {
+      getApiKeyAndHeaders: async () => ({ ok: true as const, apiKey: "sk-test" }),
+      getAll: () => [m1, m2],
+      getAvailable: () => [m1, m2],
+    };
+    const complete = async (model: Model<Api>) => {
+      completeCalls++;
+      if (model.id === "m1") {
+        return {
+          stopReason: "stop",
+          content: [{
+            type: "text",
+            text: JSON.stringify({
+              operations: [
+                { action: "add", target: "memory", content: "duplicate entry" },
+                { action: "add", target: "memory", content: "blocked after duplicate" },
+              ],
+            }),
+          }],
+        };
+      }
+      return {
+        stopReason: "stop",
+        content: [{
+          type: "text",
+          text: JSON.stringify({
+            operations: [{ action: "add", target: "memory", content: "fallback after rejected no-op" }],
+          }),
+        }],
+      };
+    };
+
+    const result = await runDirectMemoryCompletion(
+      { model: m1, modelRegistry: chainRegistry } as never,
+      store,
+      null,
+      {
+        userPrompt: "u",
+        systemPrompt: "s",
+        config: { llmModelOverride: "p1/m1", llmFallbackModels: ["p2/m2"] },
+        signal: controller.signal,
+      },
+      null,
+      null,
+      { completeSimple: complete as never },
+    );
+
+    assert.deepStrictEqual(result, { ok: true, appliedCount: 1 });
+    assert.equal(completeCalls, 2, "fallback must run when no mutation was published");
+    assert.deepStrictEqual(applied, ["fallback after rejected no-op"]);
+  });
+
+  it("treats returned store failures after duplicate no-ops as skipped without fallback", async () => {
+    const controller = new AbortController();
+    let completeCalls = 0;
+    const store = {
+      add: async (_target: string, content: string) => {
+        if (content === "duplicate entry") {
+          return { success: true, message: "Entry already exists (no duplicate added).", changed: false };
+        }
+        if (content === "returned write conflict") {
+          return { success: false, error_code: "write_conflict", error: "write conflict" };
+        }
+        throw new Error("fallback must not publish after returned failure");
+      },
+    } as unknown as MemoryStore;
+    const m1 = { id: "m1", provider: "p1", api: "openai-completions", reasoning: false } as Model<Api>;
+    const m2 = { id: "m2", provider: "p2", api: "openai-completions", reasoning: false } as Model<Api>;
+    const chainRegistry = {
+      getApiKeyAndHeaders: async () => ({ ok: true as const, apiKey: "sk-test" }),
+      getAll: () => [m1, m2],
+      getAvailable: () => [m1, m2],
+    };
+    const complete = async (model: Model<Api>) => {
+      completeCalls++;
+      if (model.id !== "m1") {
+        return {
+          stopReason: "stop",
+          content: [{ type: "text", text: JSON.stringify({ operations: [{ action: "add", target: "memory", content: "fallback should not run" }] }) }],
+        };
+      }
+      return {
+        stopReason: "stop",
+        content: [{
+          type: "text",
+          text: JSON.stringify({
+            operations: [
+              { action: "add", target: "memory", content: "duplicate entry" },
+              { action: "add", target: "memory", content: "returned write conflict" },
+            ],
+          }),
+        }],
+      };
+    };
+
+    const result = await runDirectMemoryCompletion(
+      { model: m1, modelRegistry: chainRegistry } as never,
+      store,
+      null,
+      {
+        userPrompt: "u",
+        systemPrompt: "s",
+        config: { llmModelOverride: "p1/m1", llmFallbackModels: ["p2/m2"] },
+        signal: controller.signal,
+      },
+      null,
+      null,
+      { completeSimple: complete as never },
+    );
+
+    assert.deepStrictEqual(result, { ok: true, appliedCount: 0 });
+    assert.equal(completeCalls, 1, "returned failures are skipped, not provider errors");
+
+    const appliedResult = await applyReviewOperations(store, null, [
+      { action: "add", target: "memory", content: "duplicate entry" },
+      { action: "add", target: "memory", content: "returned write conflict" },
+    ]);
+    assert.deepStrictEqual(appliedResult, { appliedCount: 0, skippedCount: 2 });
   });
 
   it("skips project operations when project store is unavailable", async () => {

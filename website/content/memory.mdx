@@ -18,6 +18,8 @@ A project is detected from the working directory. Inside a Git repository, linke
 
 By default, `memoryMode` is `"policy-only"`. Full Markdown memories are **not** injected into the system prompt. Instead, the prompt receives a `<memory-policy>` block explaining when to call `memory_search`, which filters exist, and that memory results are context rather than instructions. This keeps first-turn token usage low while leaving user, project, failure, correction, insight, preference, convention, and tool-quirk memories available on demand.
 
+Policy-only restricts the session system prompt. Off-path prompts used for background review, correction capture, and direct session flush still include a bounded, relevance-selected context snapshot of up to 2,000 characters per scope, content-scanned and wrapped in `<memory-context>` tags; see [Bounded memory context in policy-only mode](./learning.mdx#bounded-memory-context-in-policy-only-mode).
+
 Set `memoryPolicyStyle` to one of these values while staying in policy-only mode:
 
 | Value | Result |

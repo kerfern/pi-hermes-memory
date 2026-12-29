@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Bounded policy-only prompt memory context**: Background review, correction capture (direct and subprocess), and the direct session-flush prompt now include relevance-ranked whole entries capped at 2,000 characters per memory scope from the current store snapshot, falling back to newest entries when SQLite search is unavailable. Snapshots are content-scanned, validated against the supplied snapshot, and fenced; `legacy-inject` keeps full snapshots. The session system prompt remains policy-only. See [Learning](https://chandra447.github.io/pi-hermes-memory/learning/#bounded-memory-context-in-policy-only-mode).
 - **Strict background-model routing**: `llmAllowImplicitFallback: false` requires exact canonical `provider/model` resolution and disables implicit child retry fallback to the active session model. Explicit `llmFallbackModels` remain an ordered fallback chain.
 
 ### Fixed

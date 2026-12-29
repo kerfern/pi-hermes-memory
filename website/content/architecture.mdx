@@ -27,7 +27,7 @@ Pick a flow below and step through it with the buttons or the arrow keys.
 | Search index | SQLite FTS5 tables for memories and session messages | `sessions.db` beside the Markdown files |
 | Content scanner | Blocks secrets and prompt-injection patterns before anything is stored | Every memory and skill write |
 | Session indexer | Reads Pi session files into the search index | After each message and at shutdown |
-| Background review | Asks a model which durable facts a conversation produced | Every few turns, off the main reply |
+| Background review | Asks a model which durable facts a conversation produced, with bounded context in policy-only mode | Every few turns, off the main reply |
 | Skills | Reusable procedures in Pi-native `SKILL.md` files | Global, project or repository folders |
 
 ## Why Effect

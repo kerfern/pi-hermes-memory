@@ -177,6 +177,7 @@ describe("MemoryStore", { concurrency: 1 }, () => {
       assert.ok(r2.success);
       assert.equal(r2.entry_count, 1);
       assert.equal(r2.message, "Entry already exists (no duplicate added).");
+      assert.equal(r2.changed, false);
 
       const raw = await readRaw(memoryPath);
       const count = raw.split(ENTRY_DELIMITER).filter(Boolean).length;

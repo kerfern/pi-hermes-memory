@@ -648,65 +648,76 @@ export async function applyReviewOperations(
     const memoryTarget = rawTarget === "project" ? "memory" : rawTarget === "failure" ? "failure" : rawTarget;
     const activeStore = rawTarget === "project" ? projectStore! : store;
 
-    let result: MemoryResult;
-    switch (op.action) {
-      case "add": {
-        if (!op.content?.trim()) {
-          skippedCount++;
-          continue;
+    try {
+      let result: MemoryResult;
+      switch (op.action) {
+        case "add": {
+          if (!op.content?.trim()) {
+            skippedCount++;
+            continue;
+          }
+          if (rawTarget === "failure") {
+            const category = op.category ?? "failure";
+            result = await activeStore.addFailure(op.content, {
+              category,
+              failureReason: op.failure_reason,
+              project: projectName ?? undefined,
+              signal: options.signal,
+            });
+            if (result.success && result.changed !== false) {
+              appliedCount++;
+            } else {
+              skippedCount++;
+            }
+          } else {
+            result = await activeStore.add(memoryTarget, op.content, options.signal);
+            if (result.success && result.changed !== false) {
+              appliedCount++;
+            } else {
+              skippedCount++;
+            }
+          }
+          break;
         }
-        if (rawTarget === "failure") {
-          const category = op.category ?? "failure";
-          result = await activeStore.addFailure(op.content, {
-            category,
-            failureReason: op.failure_reason,
-            project: projectName ?? undefined,
-            signal: options.signal,
-          });
+        case "replace": {
+          if (!op.old_text || !op.content?.trim()) {
+            skippedCount++;
+            continue;
+          }
+          result = await activeStore.replace(memoryTarget, op.old_text, op.content, options.signal);
           if (result.success) {
             appliedCount++;
           } else {
             skippedCount++;
           }
-        } else {
-          result = await activeStore.add(memoryTarget, op.content, options.signal);
+          break;
+        }
+        case "remove": {
+          if (!op.old_text) {
+            skippedCount++;
+            continue;
+          }
+          result = await activeStore.remove(memoryTarget, op.old_text, options.signal);
           if (result.success) {
             appliedCount++;
           } else {
             skippedCount++;
           }
+          break;
         }
-        break;
-      }
-      case "replace": {
-        if (!op.old_text || !op.content?.trim()) {
+        default:
           skippedCount++;
           continue;
-        }
-        result = await activeStore.replace(memoryTarget, op.old_text, op.content, options.signal);
-        if (result.success) {
-          appliedCount++;
-        } else {
-          skippedCount++;
-        }
-        break;
       }
-      case "remove": {
-        if (!op.old_text) {
-          skippedCount++;
-          continue;
-        }
-        result = await activeStore.remove(memoryTarget, op.old_text, options.signal);
-        if (result.success) {
-          appliedCount++;
-        } else {
-          skippedCount++;
-        }
-        break;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (options.signal?.aborted || appliedCount > 0) {
+        skippedCount += operations.length - i;
+        return options.signal?.aborted
+          ? { appliedCount, skippedCount, aborted: appliedCount === 0 }
+          : { appliedCount, skippedCount, error: message };
       }
-      default:
-        skippedCount++;
-        continue;
+      throw error;
     }
 
     if (options.signal?.aborted) {
@@ -805,6 +816,29 @@ interface DirectReviewDependencies {
 
 /** Links the Effect fiber's abort signal with the caller's signal so a provider
  * completion observes both per-model timeout interruption and caller cancellation. */
+function abortCompletionEffect(signal: AbortSignal): Effect.Effect<never, DirectCompletionError> {
+  return Effect.callback<never, DirectCompletionError>((resume) => {
+    if (signal.aborted) {
+      resume(Effect.fail(new DirectCompletionError({ message: "aborted" })));
+      return;
+    }
+    const onAbort = () => resume(Effect.fail(new DirectCompletionError({ message: "aborted" })));
+    signal.addEventListener("abort", onAbort, { once: true });
+    return Effect.sync(() => signal.removeEventListener("abort", onAbort));
+  });
+}
+
+/** Races only an interruptible auth/provider step against caller cancellation;
+ * publication cleanup is intentionally left to complete once started. */
+function raceWithCallerAbort<A, E>(
+  effect: Effect.Effect<A, E>,
+  signal: AbortSignal | undefined,
+): Effect.Effect<A, E | DirectCompletionError> {
+  if (!signal) return effect;
+  if (signal.aborted) return Effect.fail(new DirectCompletionError({ message: "aborted" }));
+  return Effect.raceFirst(effect, abortCompletionEffect(signal));
+}
+
 function linkAbortSignals(
   fiberSignal: AbortSignal,
   external: AbortSignal | undefined,
@@ -866,10 +900,13 @@ const runDirectMemoryCompletionEffect = Effect.fn("reviewMemoryOps.runDirectMemo
     // next iteration's listener would never fire for an already-aborted
     // signal, so continuing would burn a full timeout per remaining model.
     if (options.signal?.aborted) return aborted();
-    const auth = yield* Effect.tryPromise({
-      try: () => resolveRequestAuth(ctx.modelRegistry, model),
-      catch: (error) => error,
-    });
+    const auth = yield* raceWithCallerAbort(
+      Effect.tryPromise({
+        try: () => resolveRequestAuth(ctx.modelRegistry, model),
+        catch: (error) => error,
+      }),
+      options.signal,
+    );
     if (options.signal?.aborted) return aborted();
     if (!auth.ok || !hasRequestAuth(ctx.modelRegistry, model, auth)) {
       lastResult = {
@@ -946,10 +983,13 @@ const runDirectMemoryCompletionEffect = Effect.fn("reviewMemoryOps.runDirectMemo
       // once only when the effective request auth actually changed; otherwise
       // this is a real auth problem and the subprocess fallback should handle
       // it (#139).
-      const rotated = yield* Effect.tryPromise({
-        try: () => resolveRequestAuth(ctx.modelRegistry, model),
-        catch: (error) => error,
-      });
+      const rotated = yield* raceWithCallerAbort(
+        Effect.tryPromise({
+          try: () => resolveRequestAuth(ctx.modelRegistry, model),
+          catch: (error) => error,
+        }),
+        options.signal,
+      );
       if (!rotated.ok || !hasRequestAuth(ctx.modelRegistry, model, rotated) || sameRequestAuth(rotated, requestAuth)) {
         return yield* Effect.fail(first.failure);
       }
@@ -961,7 +1001,10 @@ const runDirectMemoryCompletionEffect = Effect.fn("reviewMemoryOps.runDirectMemo
     // One per-model timeout, shared across the initial attempt and the single
     // auth-rotation retry; the provider observes interruption through the
     // Effect-provided abort signal.
-    const attempt = yield* attemptCompletion.pipe(Effect.timeoutOption(timeoutMs), Effect.result);
+    const attempt = yield* raceWithCallerAbort(
+      attemptCompletion.pipe(Effect.timeoutOption(timeoutMs)),
+      options.signal,
+    ).pipe(Effect.result);
     if (attempt._tag === "Failure") {
       if (options.signal?.aborted) return aborted();
       const err = attempt.failure;
@@ -1081,6 +1124,9 @@ const runDirectMemoryCompletionEffect = Effect.fn("reviewMemoryOps.runDirectMemo
       return aborted();
     }
     if (applied.success.error) {
+      if (applied.success.appliedCount > 0) {
+        return { ok: true, appliedCount: applied.success.appliedCount };
+      }
       lastResult = {
         ok: false,
         appliedCount: 0,
@@ -1104,13 +1150,16 @@ export async function runDirectMemoryCompletion(
   projectName?: string | null,
   deps: DirectReviewDependencies = {},
 ): Promise<DirectReviewResult> {
-  return runAbortable(runDirectMemoryCompletionEffect(
-    ctx,
-    store,
-    projectStore,
-    options,
-    dbManager,
-    projectName,
-    deps,
-  ));
+  try {
+    // Deliberately don't pass the caller signal here: publication cleanup is
+    // allowed to settle, while the Effect races only auth/provider work.
+    return await runAbortable(
+      runDirectMemoryCompletionEffect(ctx, store, projectStore, options, dbManager, projectName, deps),
+    );
+  } catch (error) {
+    if (options.signal?.aborted) {
+      return { ok: false, appliedCount: 0, fallbackReason: "aborted" };
+    }
+    throw error;
+  }
 }

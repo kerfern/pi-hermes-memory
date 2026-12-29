@@ -9,7 +9,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseManager } from "../../src/store/db.js";
-import { getMemories } from "../../src/store/sqlite-memory-store.js";
+import { getMemories, syncMemoryEntry } from "../../src/store/sqlite-memory-store.js";
 import { MemoryStore } from "../../src/store/memory-store.js";
 import { registerMemoryTool } from "../../src/tools/memory-tool.js";
 import { isCorrection, setupCorrectionDetector } from "../../src/handlers/correction-detector.js";
@@ -507,6 +507,7 @@ describe("setupCorrectionDetector handler", () => {
     await correctionStore.loadFromDisk();
 
     const failingDbManager = {
+      isOpen: () => true,
       getDb: () => {
         throw new Error('sqlite unavailable');
       },
@@ -679,6 +680,83 @@ describe("setupCorrectionDetector handler", () => {
       assert.strictEqual(directCalls.length, 0, "direct transport must be skipped for subprocess config");
       assert.ok(execCalls.length >= 1, "subprocess must run when direct transport is disabled");
     });
+  });
+
+  it("wires bounded policy-only selection into correction prompts", async () => {
+    const pi = createMockPi();
+    const matching = "alpha package guide";
+    const newer = "beta unrelated note";
+    syncMemoryEntry(dbManager, { content: matching, target: "memory" });
+    syncMemoryEntry(dbManager, { content: newer, target: "memory" });
+    const correctionStore = {
+      getMemoryEntries: () => [matching, newer],
+      getUserEntries: () => [],
+      addFailure: async () => {},
+    };
+    setupCorrectionDetector(
+      pi,
+      correctionStore as unknown as MemoryStore,
+      null,
+      { ...directTransportConfig, memoryMode: "policy-only" },
+      dbManager,
+      null,
+      makeDirectDeps({ ok: true, appliedCount: 1 }),
+    );
+    fireMessageEnd("user", "no, use alpha package instead");
+    await fireTurnEnd([
+      { type: "message", message: { role: "user", content: [{ type: "text", text: "no, use alpha package instead" }] } },
+      { type: "message", message: { role: "assistant", content: [{ type: "text", text: "I used gamma tool" }] } },
+    ]);
+
+    const options = directCalls[0][3] as { userPrompt: string };
+    assert.match(options.userPrompt, /<memory-context>/);
+    assert.ok(options.userPrompt.includes(matching));
+    assert.equal(options.userPrompt.includes(newer), false);
+  });
+
+  it("applies bounded policy-only selection to subprocess correction prompts", async () => {
+    const pi = createMockPi();
+    const promptTexts: string[] = [];
+    const originalExec = pi.exec;
+    pi.exec = async (...args: any[]) => {
+      const childArgs = [...args[1]];
+      const reference = childArgs.at(-1);
+      if (typeof reference === "string" && reference.startsWith("@")) {
+        promptTexts.push(fs.readFileSync(reference.slice(1), "utf-8"));
+      }
+      return originalExec(...args);
+    };
+    const matching = "alpha package guide";
+    const newer = "beta unrelated note";
+    syncMemoryEntry(dbManager, { content: matching, target: "memory" });
+    syncMemoryEntry(dbManager, { content: newer, target: "memory" });
+    const correctionStore = {
+      getMemoryEntries: () => [matching, newer],
+      getUserEntries: () => [],
+      addFailure: async () => {},
+    };
+    setupCorrectionDetector(
+      pi,
+      correctionStore as unknown as MemoryStore,
+      null,
+      { ...directTransportConfig, reviewTransport: "subprocess", memoryMode: "policy-only" },
+      dbManager,
+      null,
+      makeDirectDeps({ ok: true, appliedCount: 1 }),
+    );
+    fireMessageEnd("user", "no, use alpha package instead");
+    await fireTurnEnd([
+      { type: "message", message: { role: "user", content: [{ type: "text", text: "no, use alpha package instead" }] } },
+      { type: "message", message: { role: "assistant", content: [{ type: "text", text: "I used gamma tool" }] } },
+    ]);
+
+    assert.strictEqual(directCalls.length, 0, "subprocess transport must skip direct correction");
+    assert.ok(execCalls.length >= 1, "subprocess correction prompt must run");
+    assert.equal(promptTexts.length, 1);
+    const prompt = promptTexts[0];
+    assert.match(prompt, /<memory-context>/);
+    assert.ok(prompt.includes(matching));
+    assert.equal(prompt.includes(newer), false);
   });
 
   it("does not register handlers when correctionDetection is false", () => {

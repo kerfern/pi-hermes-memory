@@ -33,7 +33,6 @@ import {
   DEFAULT_FLUSH_COMPACT_TIMEOUT_MS,
   DEFAULT_FLUSH_SHUTDOWN_TIMEOUT_MS,
   DIRECT_FLUSH_SYSTEM_PROMPT,
-  ENTRY_DELIMITER,
   FLUSH_PROMPT,
 } from "../constants.ts";
 import type { MemoryConfig } from "../types.ts";
@@ -42,6 +41,7 @@ import { measureLifecycle } from "../lifecycle-timing.ts";
 import { collectMessageParts } from "./message-parts.ts";
 import { execChildPrompt, resolveChildPiModel } from "./pi-child-process.ts";
 import { runDirectMemoryCompletion, usesDirectTransport } from "./review-memory-ops.ts";
+import { selectPromptMemories } from "./background-review.ts";
 import { resolveProjectName, resolveProjectStore, type ProjectNameRef, type ProjectStoreRef } from "../project-context.ts";
 import { runAbortable } from "../effect/boundary.ts";
 import { withTimeSeams } from "../effect/clock.ts";
@@ -90,9 +90,12 @@ const linkBudget = Effect.fn("session-flush.linkBudget")(function* (
   parent?.addEventListener("abort", onParent, { once: true });
   if (parent?.aborted) controller.abort();
   yield* Effect.addFinalizer(() => Effect.sync(() => parent?.removeEventListener("abort", onParent)));
-  const remainingMs = Math.max(0, deadline - (yield* Clock.currentTimeMillis));
   yield* Effect.forkScoped(
-    Effect.sleep(remainingMs).pipe(Effect.andThen(Effect.sync(() => controller.abort()))),
+    Effect.gen(function* () {
+      const remainingMs = Math.max(0, deadline - (yield* Clock.currentTimeMillis));
+      if (remainingMs > 0) yield* Effect.sleep(remainingMs);
+      controller.abort();
+    }),
   );
   return controller.signal;
 });
@@ -114,23 +117,22 @@ function notifyCompactFailure(
 }
 
 function buildDirectFlushUserPrompt(
-  store: MemoryStore,
-  projectStore: MemoryStore | null,
+  selection: { currentMemory: string; currentUser: string; currentProject: string | null },
   parts: string[],
 ): string {
   const sections = [
     "--- Current Memory ---",
-    store.getMemoryEntries().join(ENTRY_DELIMITER) || "(empty)",
+    selection.currentMemory || "(empty)",
     "",
     "--- Current User Profile ---",
-    store.getUserEntries().join(ENTRY_DELIMITER) || "(empty)",
+    selection.currentUser || "(empty)",
   ];
 
-  if (projectStore) {
+  if (selection.currentProject !== null) {
     sections.push(
       "",
       "--- Current Project Memory ---",
-      projectStore.getMemoryEntries().join(ENTRY_DELIMITER) || "(empty)",
+      selection.currentProject || "(empty)",
     );
   }
 
@@ -200,33 +202,44 @@ export function setupSessionFlush(
 
     yield* Effect.scoped(
       Effect.gen(function* () {
-        const budgetSignal = yield* linkBudget(signal, deadline);
         if (usesDirectTransport(config)) {
-          const directResult = yield* Effect.result(
-            Effect.tryPromise({
-              try: () =>
-                runDirect(
-                  ctx,
-                  store,
-                  activeProjectStore,
-                  {
-                    systemPrompt: [
-                      DIRECT_FLUSH_SYSTEM_PROMPT,
-                      "",
-                      buildMemoryTargetRoutingGuidance(activeProjectStore !== null),
-                    ].join("\n"),
-                    userPrompt: buildDirectFlushUserPrompt(store, activeProjectStore, parts),
-                    config,
-                    timeoutMs,
-                    signal: budgetSignal,
-                  },
-                  dbManager,
-                  activeProjectName,
-                ),
-              catch: (error) => error,
-            }),
-          );
-          if (directResult._tag === "Success" && directResult.success.ok) return;
+          const memorySelection = selectPromptMemories({
+            store,
+            projectStore: activeProjectStore,
+            config,
+            dbManager,
+            projectName: activeProjectName,
+            query: parts.join("\n\n"),
+          });
+          const selectionRemainingMs = timeoutMs - Math.max(0, (yield* Clock.currentTimeMillis) - started);
+          if (selectionRemainingMs > 0) {
+            const budgetSignal = yield* linkBudget(signal, deadline);
+            const directResult = yield* Effect.result(
+              Effect.tryPromise({
+                try: () =>
+                  runDirect(
+                    ctx,
+                    store,
+                    activeProjectStore,
+                    {
+                      systemPrompt: [
+                        DIRECT_FLUSH_SYSTEM_PROMPT,
+                        "",
+                        buildMemoryTargetRoutingGuidance(activeProjectStore !== null),
+                      ].join("\n"),
+                      userPrompt: buildDirectFlushUserPrompt(memorySelection, parts),
+                      config,
+                      timeoutMs: selectionRemainingMs,
+                      signal: budgetSignal,
+                    },
+                    dbManager,
+                    activeProjectName,
+                  ),
+                catch: (error) => error,
+              }),
+            );
+            if (directResult._tag === "Success" && directResult.success.ok) return;
+          }
         }
 
         const elapsed = Math.max(0, (yield* Clock.currentTimeMillis) - started);

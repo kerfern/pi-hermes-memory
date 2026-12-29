@@ -23,7 +23,6 @@ import {
   CORRECTION_NEGATIVE_PATTERNS,
   CORRECTION_DIRECTIVE_WORDS,
   DIRECT_CORRECTION_SYSTEM_PROMPT,
-  ENTRY_DELIMITER,
 } from "../constants.ts";
 import type { MemoryConfig } from "../types.ts";
 import type { EnsureMemoryReady } from "../memory-initialization.ts";
@@ -32,6 +31,7 @@ import { execChildPrompt, resolveChildPiModel } from "./pi-child-process.ts";
 import { resolveProjectName, resolveProjectStore, type ProjectNameRef, type ProjectStoreRef } from "../project-context.ts";
 import { runDirectMemoryCompletion, usesDirectTransport } from "./review-memory-ops.ts";
 import { runAbortable } from "../effect/boundary.ts";
+import { selectPromptMemories } from "./background-review.ts";
 
 /**
  * Extract the directive part from a correction message.
@@ -170,23 +170,28 @@ export function setupCorrectionDetector(
 
     const activeProjectStore = resolveProjectStore(projectStore);
     const activeProjectName = resolveProjectName(projectName);
-    const currentMemory = store.getMemoryEntries().join(ENTRY_DELIMITER);
-    const currentUser = store.getUserEntries().join(ENTRY_DELIMITER);
-    const currentProject = activeProjectStore ? activeProjectStore.getMemoryEntries().join(ENTRY_DELIMITER) : null;
+    const selection = selectPromptMemories({
+      store,
+      projectStore: activeProjectStore,
+      config,
+      dbManager,
+      projectName: activeProjectName,
+      query: [correctionText, ...recentParts].join("\n\n"),
+    });
 
     const promptBody = [
       "--- Current Memory ---",
-      currentMemory || "(empty)",
+      selection.currentMemory || "(empty)",
       "",
       "--- Current User Profile ---",
-      currentUser || "(empty)",
+      selection.currentUser || "(empty)",
     ];
 
-    if (currentProject !== null) {
+    if (selection.currentProject !== null) {
       promptBody.push(
         "",
         "--- Current Project Memory ---",
-        currentProject || "(empty)",
+        selection.currentProject || "(empty)",
       );
     }
 

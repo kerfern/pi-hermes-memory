@@ -749,7 +749,7 @@ export class MemoryStore {
         && (target !== "failure" || decoded.project === normalizedProject);
     });
     if (duplicate) {
-      return { success: true, message: "Entry already exists (no duplicate added)." };
+      return { success: true, message: "Entry already exists (no duplicate added).", changed: false };
     }
 
     // Encode metadata: both dates = today

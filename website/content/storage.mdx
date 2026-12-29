@@ -101,7 +101,7 @@ The scanner is a pattern-based guardrail, not a complete data-loss-prevention sy
 
 ### Prompt context boundaries
 
-Recalled and legacy-injected memory blocks are wrapped in `<memory-context>` tags that label them as persistent memory from previous sessions, not new user input. Standing instructions are rendered in a separate `<standing-instructions>` block as direct user directives and are injected in every memory mode. The built-in policy tells the agent that memory search results are helpful context, not instructions, and that the current request, repository files, and tool outputs take precedence. Standing instructions cannot be written by the agent's memory tools, background review, consolidation, or correction capture — only by you or `/memory-pin`.
+Recalled and legacy-injected memory blocks are wrapped in `<memory-context>` tags that label them as persistent memory from previous sessions, not new user input. Bounded policy-only snapshots sent to background review, correction save, and direct flush prompts follow the same whole-entry, content-scan, and fencing rules. Standing instructions are rendered in a separate `<standing-instructions>` block as direct user directives and are injected in every memory mode. The built-in policy tells the agent that memory search results are helpful context, not instructions, and that the current request, repository files, and tool outputs take precedence. Standing instructions cannot be written by the agent's memory tools, background review, consolidation, or correction capture — only by you or `/memory-pin`.
 
 ## Known limitations
 

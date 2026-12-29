@@ -1175,4 +1175,16 @@ describe('sqlite-memory-store', () => {
       assert.ok(stats.byProject.length > 0);
     });
   });
+
+  describe('searchMemories project scope', () => {
+    it('searches only global entries when project is null', () => {
+      syncMemoryEntry(dbManager, { content: 'alpha global fact', target: 'memory' });
+      syncMemoryEntry(dbManager, { content: 'alpha project fact', target: 'memory', project: 'project-a' });
+
+      const results = searchMemories(dbManager, 'alpha', { target: 'memory', project: null });
+
+      assert.deepStrictEqual(results.map((entry) => entry.content), ['alpha global fact']);
+      assert.strictEqual(results[0].project, null);
+    });
+  });
 });

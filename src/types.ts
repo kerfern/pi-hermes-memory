@@ -196,6 +196,8 @@ export interface MemoryResult {
   error?: string;
   error_code?: MemoryMutationErrorCode;
   message?: string;
+  /** False when a successful operation was a no-op (for example a duplicate add). */
+  changed?: boolean;
   warning?: string;
   warnings?: string[];
   target?: "memory" | "user" | "failure" | "project";
